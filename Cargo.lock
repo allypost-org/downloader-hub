@@ -201,7 +201,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "app-actions"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "anyhow",
  "app-config",
@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "app-config"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "app-macros",
  "clap",
@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "app-database"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "anyhow",
  "app-config",
@@ -283,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "app-helpers"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "addr",
  "anyhow",
@@ -314,7 +314,7 @@ dependencies = [
 
 [[package]]
 name = "app-logger"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "app-config",
  "tracing",
@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "app-macros"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "quote",
  "syn 3.0.9",
@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "app-peer-comms"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "anyhow",
  "app-config",
@@ -363,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "app-requests"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "derive_more 2.1.1",
  "http 1.5.0",
@@ -378,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "app-tasks"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "anyhow",
  "app-config",
@@ -1957,7 +1957,7 @@ checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
 name = "downloader-admin"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "app-config",
  "app-database",
@@ -1992,7 +1992,7 @@ dependencies = [
 
 [[package]]
 name = "downloader-bot"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "anyhow",
  "app-config",
@@ -2027,7 +2027,7 @@ dependencies = [
 
 [[package]]
 name = "downloader-central"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "accept-header",
  "app-config",
@@ -2062,7 +2062,7 @@ dependencies = [
 
 [[package]]
 name = "downloader-cli"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "app-actions",
  "app-config",
@@ -2080,7 +2080,7 @@ dependencies = [
 
 [[package]]
 name = "downloader-worker"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "anyhow",
  "app-actions",
