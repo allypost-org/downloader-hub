@@ -14,13 +14,13 @@
   "type": "commonjs",
   "dependencies": {
     "@convex-dev/aggregate": "^0.2.2",
-    "convex": "^1.45.0",
-    "convex-helpers": "^0.1.105",
-    "lodash": "^4.17.21"
+    "convex": "^1.49.0",
+    "convex-helpers": "^0.1.134",
+    "lodash": "^4.18.1"
   },
   "devDependencies": {
-    "@types/lodash": "^4.17.20",
-    "prettier": "^3.9.4",
+    "@types/lodash": "^4.17.27",
+    "prettier": "^3.9.10",
     "typescript": "^6.0.3"
   }
 }

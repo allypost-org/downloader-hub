@@ -10,15 +10,15 @@ anyhow.workspace = true
 app-config.workspace = true
 app-database.workspace = true
 app-requests.workspace = true
-bao-tree = "0.16.1"
+bao-tree = "0.17.0"
 bytes = { version = "1.12.1", features = ["serde"] }
 data-encoding = "2.11.1"
 derive_more = "2.1.1"
 futures.workspace = true
-iroh = { version = "1.3", default-features = false, features = ["fast-apple-datapath", "metrics", "portmapper", "tls-aws-lc-rs"] }
-iroh-blobs = "0.103"
-iroh-gossip = { version = "0.101", features = [] }
-iroh-mdns-address-lookup = "0.6.0"
+iroh = { version = "1.4", default-features = false, features = ["fast-apple-datapath", "metrics", "portmapper", "tls-aws-lc-rs"] }
+iroh-blobs = "0.104"
+iroh-gossip = { version = "0.102", features = [] }
+iroh-mdns-address-lookup = "0.6.1"
 iroh-tickets = "1.0"
 irpc = { version = "0.17", features = ["derive"] }
 irpc-iroh = "0.17"

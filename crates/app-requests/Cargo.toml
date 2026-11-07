@@ -14,7 +14,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 rustls-native-certs = "0.8"
 serde.workspace = true
 url.workspace = true
-webpki-root-certs = "1.0.9"
+webpki-root-certs = "1.0.11"
 
 [lints]
 workspace = true

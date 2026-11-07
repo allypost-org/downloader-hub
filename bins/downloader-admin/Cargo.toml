@@ -17,14 +17,14 @@ axum = { version = "0.8.9", features = ["macros", "ws"] }
 axum-extra = { version = "0.12.6", features = ["cookie-key-expansion", "cookie-signed"] }
 base64 = "0.23"
 clap.workspace = true
-const_format = "0.2.36"
+const_format.workspace = true
 cookie = "0.18.2"
 dotenvy = "0.15.7"
 futures.workspace = true
 http = "1.5.0"
 jiff.workspace = true
 mime_guess = "2.0.5"
-rust-embed = "8.12.0"
+rust-embed = "8.13.0"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
