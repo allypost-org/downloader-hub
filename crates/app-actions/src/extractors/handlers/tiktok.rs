@@ -61,26 +61,19 @@ async fn get_media_download_urls(
     debug!("Getting media download urls for tiktok post");
 
     let page = fetch_page(ctx, req).await?;
-    trace!(?page.final_url, "Fetched tiktok page");
+    trace!(%page.final_url, "Fetched tiktok page");
 
-    if let Ok(media_urls) =
-        media_urls_from_post_data(ctx, &page.post_data, &page.final_url, &page.cookies)
-    {
+    if let Ok(media_urls) = media_urls_from_post_data(ctx, &page) {
         return Ok(media_urls);
     }
 
     debug!(
-        ?page.final_url,
+        %page.final_url,
         "Primary tiktok extraction failed, trying video-page fallback"
     );
     let fallback_url = video_page_fallback_url(&page.final_url)?;
     let fallback_page = fetch_page_at(ctx, &fallback_url, req, &page.cookies).await?;
-    media_urls_from_post_data(
-        ctx,
-        &fallback_page.post_data,
-        &fallback_page.final_url,
-        &fallback_page.cookies,
-    )
+    media_urls_from_post_data(ctx, &fallback_page)
 }
 
 async fn fetch_page(ctx: &ActionCtx, req: &ExtractInfoRequest) -> Result<TiktokPage, String> {
@@ -200,11 +193,10 @@ fn parse_post_data_from_html(resp_body: &str) -> Result<serde_json::Value, Strin
 
 fn media_urls_from_post_data(
     ctx: &ActionCtx,
-    post_data: &serde_json::Value,
-    referer: &Url,
-    cookies: &HashMap<String, String>,
+    page: &TiktokPage,
 ) -> Result<Vec<UrlWithMeta>, String> {
-    let video_data = post_data
+    let video_data = page
+        .post_data
         .get("__DEFAULT_SCOPE__")
         .and_then(|x| x.get("webapp.video-detail"))
         .and_then(|x| x.get("itemInfo"))
@@ -219,7 +211,12 @@ fn media_urls_from_post_data(
         .filter(|url| !url.is_empty())
     {
         trace!(?video_url, "Got video url from video data");
-        return Ok(vec![download_info(ctx, video_url, referer, cookies)]);
+        return Ok(vec![download_info(
+            ctx,
+            video_url,
+            &page.final_url,
+            &page.cookies,
+        )]);
     }
 
     let image_urls = video_data
@@ -237,7 +234,7 @@ fn media_urls_from_post_data(
                         .and_then(|x| x.first())
                         .and_then(|x| x.as_str())
                 })
-                .map(|url| download_info(ctx, url, referer, cookies))
+                .map(|url| download_info(ctx, url, &page.final_url, &page.cookies))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
