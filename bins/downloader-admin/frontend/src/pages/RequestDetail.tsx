@@ -153,6 +153,40 @@ export function RequestDetail({
       />
 
       <div className="space-y-1">
+        <div className="text-muted-foreground">
+          Refusals ({req.refusals?.length ?? 0})
+        </div>
+        {req.refusals && req.refusals.length > 0 ? (
+          <ul className="max-h-60 space-y-2 overflow-auto rounded-md bg-muted p-2 text-xs">
+            {[...req.refusals].reverse().map((r, i) => (
+              <li key={i} className="space-y-0.5">
+                <div className="flex flex-wrap gap-x-2">
+                  <span className="font-medium">{authedLabel(r.by)}</span>
+                  <span className="text-muted-foreground">
+                    {formatTime(r.at)}
+                  </span>
+                </div>
+                <div className="break-all">{r.reason}</div>
+                {r.details.length > 0 && (
+                  <ul className="list-disc space-y-0.5 pl-4 font-mono">
+                    {r.details.map((d, j) => (
+                      <li key={j} className="break-all">
+                        {d}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="text-xs text-muted-foreground">
+            No refusals recorded.
+          </p>
+        )}
+      </div>
+
+      <div className="space-y-1">
         <div className="text-muted-foreground">Info</div>
         <pre className="max-h-40 overflow-auto rounded-md bg-muted p-2 text-xs whitespace-pre-wrap">
           {(() => {

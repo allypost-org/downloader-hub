@@ -68,6 +68,14 @@ pub struct RefuseWorkItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RefuseWorkItemWithReason {
+    pub request_id: RequestId,
+    pub reason: Arc<str>,
+    pub details: Arc<[Arc<str>]>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorkRequestFree {
     pub request_id: RequestId,
 }

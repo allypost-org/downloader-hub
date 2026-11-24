@@ -92,4 +92,10 @@ pub enum CentralProtocol {
 
     #[rpc(tx = oneshot::Sender<request::SecretsResult>)]
     GetSecrets(request::GetSecrets),
+
+    // Appended rather than extending `RefuseWorkItem` in place: postcard is
+    // positional, so this keeps workers that predate refusal reasons working
+    // against a newer central during a rolling deploy.
+    #[rpc(tx = oneshot::Sender<FreeResult>)]
+    RefuseWorkItemWithReason(request::RefuseWorkItemWithReason),
 }

@@ -304,8 +304,9 @@ where
             WorkRequestWatchEvent::Request(req) => match req.status() {
                 WorkRequestStatus::Pending => {
                     let message = if req.parked() {
-                        "All available workers couldn't process this request. It may still be \
-                         picked up by another worker."
+                        "Request is parked: every available worker refused it. It will be picked \
+                         up if a worker that can handle it comes online; otherwise ask an admin to \
+                         retry it."
                     } else {
                         "Request is waiting for processing..."
                     };

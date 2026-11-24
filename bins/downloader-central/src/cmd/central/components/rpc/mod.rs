@@ -4,7 +4,10 @@ use std::{
 };
 
 use app_database::{
-    api::authed::AuthedInfoResponse,
+    api::{
+        authed::AuthedInfoResponse,
+        requests::{RequestInfoResponse, RequestStatus},
+    },
     entity::{accounts::Platform, authed::AuthedForRole},
 };
 use app_peer_comms::{
@@ -31,7 +34,7 @@ use app_peer_comms::{
         update_status_message_result::{
             UpdateStatusMessageResult, UpdateStatusMessageResultStatus,
         },
-        work_request::request::{WorkRequest, status::WorkRequestStatus},
+        work_request::request::WorkRequest,
         work_request_snapshot::{WorkRequestSnapshot, WorkRequestSnapshotError},
         work_request_watch_event::WorkRequestWatchEvent,
     },
@@ -283,21 +286,29 @@ impl CentralRpcServer {
             }
             CentralRequest::RefuseWorkItem(r) => {
                 let WithChannels { inner, tx, .. } = r;
-                let request_id = inner.request_id.clone();
-                if !is_worker {
-                    let _ = tx.send(FreeResult::Unauthorized { request_id }).await;
-                    return;
-                }
-                match db.requests_refuse(request_id.clone(), authed_id).await {
-                    Ok(db_result) => {
-                        let wire: FreeResult = (request_id, db_result).into();
-                        let _ = tx.send(wire).await;
-                    }
-                    Err(e) => {
-                        error!(?e, "refuse work request failed");
-                        let _ = tx.send(FreeResult::BackendError { request_id }).await;
-                    }
-                }
+                let result = refuse_work_item(
+                    &db,
+                    is_worker,
+                    authed_id,
+                    inner.request_id,
+                    "No reason given (worker predates refusal reasons)",
+                    &[],
+                )
+                .await;
+                let _ = tx.send(result).await;
+            }
+            CentralRequest::RefuseWorkItemWithReason(r) => {
+                let WithChannels { inner, tx, .. } = r;
+                let result = refuse_work_item(
+                    &db,
+                    is_worker,
+                    authed_id,
+                    inner.request_id,
+                    &inner.reason,
+                    &inner.details,
+                )
+                .await;
+                let _ = tx.send(result).await;
             }
             CentralRequest::WorkRequestFree(r) => {
                 let WithChannels { inner, tx, .. } = r;
@@ -1017,6 +1028,30 @@ fn spawn_watch_mine_in_progress(
     })
 }
 
+async fn refuse_work_item(
+    db: &app_database::Database,
+    is_worker: bool,
+    authed_id: Arc<str>,
+    request_id: app_peer_comms::message::v1::common::RequestId,
+    reason: &str,
+    details: &[Arc<str>],
+) -> FreeResult {
+    if !is_worker {
+        return FreeResult::Unauthorized { request_id };
+    }
+    debug!(?request_id, ?authed_id, reason, "worker refused work item");
+    match db
+        .requests_refuse(request_id.clone(), authed_id, reason, details)
+        .await
+    {
+        Ok(db_result) => (request_id, db_result).into(),
+        Err(e) => {
+            error!(?e, "refuse work request failed");
+            FreeResult::BackendError { request_id }
+        }
+    }
+}
+
 /// Decode the `filesData` JSON string stored on a delivering row into typed
 /// wire file references. An empty/absent payload decodes to an empty list.
 /// Used only when mapping a successful `ackDelivery` claim to the wire result.
@@ -1121,7 +1156,10 @@ async fn run_watch(
             return;
         }
     };
-    if let Err(e) = send_request(&state, &tx, &initial).await {
+    let mut parked_workers = state.parked_workers.subscribe();
+    let mut row = initial;
+    let mut last_parked = is_parked(&row, &parked_workers.borrow_and_update());
+    if let Err(e) = send_request(&tx, &row, last_parked).await {
         error!(?e, watch_id, "watch request initial conversion failed");
         let _ = tx.send(WorkRequestWatchEvent::BackendError).await;
         return;
@@ -1142,7 +1180,7 @@ async fn run_watch(
 
     tokio::pin!(stream);
     loop {
-        tokio::select! {
+        let row_changed = tokio::select! {
             biased;
             closed = conn.closed() => {
                 debug!(?closed, watch_id, "watch request client disconnected");
@@ -1158,12 +1196,9 @@ async fn run_watch(
             emission = stream.next() => {
                 let Some(emission) = emission else { return; };
                 match emission {
-                    Ok(Some(row)) => {
-                        if let Err(e) = send_request(&state, &tx, &row).await {
-                            error!(?e, watch_id, "watch request conversion failed");
-                            let _ = tx.send(WorkRequestWatchEvent::BackendError).await;
-                            return;
-                        }
+                    Ok(Some(updated)) => {
+                        row = updated;
+                        true
                     }
                     // null from the requester-scoped query: the row no longer
                     // belongs to this bot (or was deleted). Non-disclosing.
@@ -1180,23 +1215,34 @@ async fn run_watch(
                     }
                 }
             }
+            Ok(()) = parked_workers.changed(),
+                if matches!(row.status, RequestStatus::Pending) && !row.refused_by.is_empty() => false,
+        };
+        let parked = is_parked(&row, &parked_workers.borrow_and_update());
+        if row_changed || parked != last_parked {
+            if let Err(e) = send_request(&tx, &row, parked).await {
+                error!(?e, watch_id, "watch request conversion failed");
+                let _ = tx.send(WorkRequestWatchEvent::BackendError).await;
+                return;
+            }
+            last_parked = parked;
         }
     }
 }
 
+fn is_parked(row: &RequestInfoResponse, workers: &[Arc<str>]) -> bool {
+    matches!(row.status, RequestStatus::Pending)
+        && !workers.is_empty()
+        && workers.iter().all(|worker| row.refused_by.contains(worker))
+}
+
 async fn send_request(
-    state: &crate::cmd::central::components::state::CentralState,
     tx: &app_peer_comms::irpc::channel::mpsc::Sender<WorkRequestWatchEvent>,
-    row: &app_database::api::requests::RequestInfoResponse,
+    row: &RequestInfoResponse,
+    parked: bool,
 ) -> Result<(), app_peer_comms::message::v1::central::work_request::request::WorkRequestError> {
-    let mut work_request = std::convert::TryInto::<WorkRequest>::try_into(row)?;
-    if matches!(work_request.status(), WorkRequestStatus::Pending) {
-        work_request.parked = state
-            .distributor()
-            .is_refused_by_all_parked(&row.refused_by)
-            .await
-            .unwrap_or(false);
-    }
+    let mut work_request = WorkRequest::try_from(row)?;
+    work_request.parked = parked;
     let _ = tx.send(WorkRequestWatchEvent::Request(work_request)).await;
     Ok(())
 }

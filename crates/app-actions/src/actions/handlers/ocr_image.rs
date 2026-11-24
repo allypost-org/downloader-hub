@@ -153,8 +153,7 @@ impl Action for OcrImage {
                     request
                         .file_path
                         .file_name()
-                        .map(|x| x.to_string_lossy().to_string())
-                        .unwrap_or_default(),
+                        .map_or_default(|x| x.to_string_lossy().to_string()),
                 );
 
                 let file_mime = {

@@ -77,6 +77,13 @@ export const requestWorkKind = v.union(
 );
 
 export const requestsId = "downloader_hub_requests" as const;
+export const requestRefusal = {
+  by: v.id(authedId),
+  at: v.int64(),
+  reason: v.string(),
+  details: v.array(v.string()),
+};
+
 export const requests = {
   requester: v.id(authedId),
   info: v.string(),
@@ -95,6 +102,9 @@ export const requests = {
   metadata: v.optional(v.record(v.string(), v.string())),
   lastModified: v.int64(),
   refusedBy: v.optional(v.array(v.id(authedId))),
+  // append-only refusal log (capped), kept separate from the `refusedBy` set
+  // that work distribution reads.
+  refusals: v.optional(v.array(v.object(requestRefusal))),
   // end-user who ordered the download (the bot itself is `requester`).
   // both are optional so legacy rows keep validating.
   orderedBy: v.optional(accountUserRef),

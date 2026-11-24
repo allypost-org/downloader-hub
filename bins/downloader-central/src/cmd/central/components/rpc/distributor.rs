@@ -12,7 +12,7 @@ use app_peer_comms::{
     irpc::channel::oneshot, message::v1::central::get_work_item_result::GetWorkItemResult,
     rpc::request::AdminParkedWorker,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{debug, error, trace, warn};
 
 use crate::cmd::central::components::metrics;
@@ -27,14 +27,8 @@ pub(super) struct Waiter {
 pub(super) enum Cmd {
     Available(Arc<[RequestInfoResponse]>),
     GetWorkItem(Waiter),
-    Disconnect {
-        session_id: u64,
-    },
+    Disconnect { session_id: u64 },
     ListParked(oneshot::Sender<Vec<AdminParkedWorker>>),
-    IsRefusedByAllParked {
-        refused_by: Arc<[Arc<str>]>,
-        reply: oneshot::Sender<bool>,
-    },
 }
 
 #[derive(Clone)]
@@ -43,9 +37,12 @@ pub struct WorkDistributor {
 }
 
 impl WorkDistributor {
-    pub fn spawn(db: Arc<Database>) -> (Self, tokio::task::JoinHandle<()>) {
+    pub fn spawn(
+        db: Arc<Database>,
+        parked_workers: watch::Sender<Vec<Arc<str>>>,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
         let (cmd_tx, cmd_rx) = mpsc::channel(256);
-        let handle = tokio::spawn(run(cmd_rx, db));
+        let handle = tokio::spawn(run(cmd_rx, db, parked_workers));
         (Self { cmd_tx }, handle)
     }
 
@@ -96,35 +93,22 @@ impl WorkDistributor {
         }
         rx.await.ok()
     }
-
-    pub async fn is_refused_by_all_parked(&self, refused_by: &[Arc<str>]) -> Option<bool> {
-        let (tx, rx) = oneshot::channel();
-        if self
-            .cmd_tx
-            .send(Cmd::IsRefusedByAllParked {
-                refused_by: refused_by.into(),
-                reply: tx,
-            })
-            .await
-            .is_err()
-        {
-            warn!("WorkDistributor gone; failing is_refused_by_all_parked");
-            return None;
-        }
-        rx.await.ok()
-    }
 }
 
-async fn run(mut rx: mpsc::Receiver<Cmd>, db: Arc<Database>) {
+async fn run(
+    mut rx: mpsc::Receiver<Cmd>,
+    db: Arc<Database>,
+    parked_workers: watch::Sender<Vec<Arc<str>>>,
+) {
     let mut waiting = VecDeque::new();
     let mut available = Vec::new();
 
     while let Some(cmd) = rx.recv().await {
+        let parked_before = waiting.len();
         match cmd {
             Cmd::Available(items) => {
                 available = items.to_vec();
                 distribute(&mut waiting, &mut available, &db).await;
-                metrics::set_parked_workers(waiting.len());
             }
             Cmd::GetWorkItem(waiter) => {
                 trace!(
@@ -139,7 +123,6 @@ async fn run(mut rx: mpsc::Receiver<Cmd>, db: Arc<Database>) {
                         "Parked worker (no takeable item right now)"
                     );
                 }
-                metrics::set_parked_workers(waiting.len());
             }
             Cmd::Disconnect { session_id } => {
                 let before = waiting.len();
@@ -151,7 +134,6 @@ async fn run(mut rx: mpsc::Receiver<Cmd>, db: Arc<Database>) {
                         dropped, "Dropped parked waiter(s) on disconnect"
                     );
                 }
-                metrics::set_parked_workers(waiting.len());
             }
             Cmd::ListParked(tx) => {
                 let parked: Vec<AdminParkedWorker> = waiting
@@ -163,11 +145,12 @@ async fn run(mut rx: mpsc::Receiver<Cmd>, db: Arc<Database>) {
                     .collect();
                 let _ = tx.send(parked).await;
             }
-            Cmd::IsRefusedByAllParked { refused_by, reply } => {
-                let parked = !waiting.is_empty()
-                    && waiting.iter().all(|w| refused_by.contains(&w.authed_id));
-                let _ = reply.send(parked).await;
-            }
+        }
+        // A command only adds or removes waiters. Distribution can requeue
+        // the same waiter at the back when a take fails.
+        if waiting.len() != parked_before {
+            metrics::set_parked_workers(waiting.len());
+            parked_workers.send_replace(waiting.iter().map(|w| w.authed_id.clone()).collect());
         }
     }
 
@@ -182,7 +165,6 @@ async fn run(mut rx: mpsc::Receiver<Cmd>, db: Arc<Database>) {
     if dropped > 0 {
         warn!(dropped, "Failed parked waiters on distributor exit");
     }
-    metrics::set_parked_workers(0);
     warn!("WorkDistributor task exited");
 }
 

@@ -28,6 +28,7 @@ export interface RequestInfoResponse {
   };
   errors: string[];
   refusedBy: string[];
+  refusals?: RequestRefusal[];
   requester: string;
   requesterName?: string;
   idempotencyKey?: string | null;
@@ -35,6 +36,13 @@ export interface RequestInfoResponse {
   createdAt: number;
   orderedBy?: AccountRef | null;
   orderedIn?: AccountRef | null;
+}
+
+export interface RequestRefusal {
+  by: string;
+  at: string;
+  reason: string;
+  details: string[];
 }
 
 export interface RequestCounts {

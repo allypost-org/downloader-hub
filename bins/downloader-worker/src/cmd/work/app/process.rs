@@ -13,9 +13,12 @@ use futures::{StreamExt, stream::FuturesUnordered};
 use jiff::ToSpan;
 use tracing::{Instrument, debug, error, info, trace, warn};
 
-use crate::cmd::work::app::{
-    WorkerLoop, broadcaster::Broadcaster,
-    helpers::extract_info_request::file_url_to_extract_info_request,
+use crate::cmd::work::{
+    app::{
+        WorkerLoop, broadcaster::Broadcaster,
+        helpers::extract_info_request::file_url_to_extract_info_request,
+    },
+    rpc::RefuseReason,
 };
 
 pub async fn process_work_request(
@@ -46,7 +49,8 @@ pub async fn process_work_request(
             warn!(id = %meta.request_id, "worker received account refresh item; refusing");
             match loop_state.rpc() {
                 Some(rpc) => {
-                    if let Err(e) = rpc.refuse_work_item(meta.request_id).await {
+                    let reason = RefuseReason::new("Workers do not process account refresh items");
+                    if let Err(e) = rpc.refuse_work_item(meta.request_id, reason).await {
                         error!(?e, "refuse_work_item failed");
                     }
                 }
@@ -262,7 +266,15 @@ async fn download_and_fix(
                     1000 + rand::random_range(0..3000),
                 ))
                 .await;
-                broadcaster.send_work_request_refuse(request_id.clone());
+                // The refuse resets the row's `errors`, so the download errors
+                // travel with the refusal to stay visible to admins.
+                let reason = if errs.is_empty() {
+                    RefuseReason::new("Extractor returned no downloadable files")
+                } else {
+                    RefuseReason::new("All downloads failed")
+                        .with_details(errs.iter().cloned().map(DownloaderError::original_message))
+                };
+                broadcaster.send_work_request_refuse(request_id.clone(), reason);
                 return;
             }
 

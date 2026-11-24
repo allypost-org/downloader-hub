@@ -12,6 +12,42 @@ use app_peer_comms::{
 };
 use arc_swap::ArcSwapOption;
 
+#[derive(Debug, Clone)]
+pub struct RefuseReason {
+    pub reason: Arc<str>,
+    pub details: Arc<[Arc<str>]>,
+}
+
+impl RefuseReason {
+    pub fn new(reason: impl Into<Arc<str>>) -> Self {
+        Self {
+            reason: reason.into(),
+            details: Arc::from([]),
+        }
+    }
+
+    #[must_use]
+    pub fn with_details<I, S>(mut self, details: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut remaining = 8 * 1024;
+        let mut bounded = Vec::new();
+        for detail in details.into_iter().take(20) {
+            if remaining == 0 {
+                break;
+            }
+            let detail = detail.as_ref();
+            let end = detail.floor_char_boundary(remaining);
+            remaining -= end;
+            bounded.push(Arc::from(&detail[..end]));
+        }
+        self.details = bounded.into();
+        self
+    }
+}
+
 pub struct RpcClient {
     inner: ArcSwapOption<irpc::Client<CentralProtocol>>,
 }
@@ -61,9 +97,17 @@ impl RpcClient {
         self.client().rpc(request::GetWorkItem).await
     }
 
-    pub async fn refuse_work_item(&self, request_id: Arc<str>) -> Result<FreeResult, irpc::Error> {
+    pub async fn refuse_work_item(
+        &self,
+        request_id: Arc<str>,
+        reason: RefuseReason,
+    ) -> Result<FreeResult, irpc::Error> {
         self.client()
-            .rpc(request::RefuseWorkItem { request_id })
+            .rpc(request::RefuseWorkItemWithReason {
+                request_id,
+                reason: reason.reason,
+                details: reason.details,
+            })
             .await
     }
 

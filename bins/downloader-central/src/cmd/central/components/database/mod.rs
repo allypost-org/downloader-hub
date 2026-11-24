@@ -11,7 +11,7 @@ use tracing::{debug, info, trace, warn};
 
 use super::state::SharedCentralState;
 
-static RETRY_DELAYS: LazyLock<Arc<[Duration]>> = LazyLock::new(|| {
+pub(super) static RETRY_DELAYS: LazyLock<Arc<[Duration]>> = LazyLock::new(|| {
     [
         Duration::from_millis(50),
         Duration::from_millis(200),
@@ -31,17 +31,6 @@ pub async fn run(state: SharedCentralState) -> super::ComponentResult {
     info!("Component ready");
 
     let mut js: JoinSet<(&'static str, super::ComponentResult)> = JoinSet::new();
-
-    js.spawn(keep_running(
-        "Database::distributor",
-        {
-            let state = state.clone();
-            Box::new(move || supervise_distributor(state.clone()))
-        },
-        RetryConfig::new()
-            .with_retry_delays(RETRY_DELAYS.clone())
-            .with_reset_retries_after(Some(FIVE_MINS)),
-    ));
 
     js.spawn(keep_running(
         "Database::available_work_watcher",
@@ -134,16 +123,6 @@ pub async fn run(state: SharedCentralState) -> super::ComponentResult {
         warn!("{name} {outcome}; restarting component");
     }
 
-    Ok(())
-}
-
-async fn supervise_distributor(state: SharedCentralState) -> super::ComponentResult {
-    let handle = state
-        .take_initial_distributor_handle()
-        .unwrap_or_else(|| state.respawn_distributor());
-    handle.await.map_err(|e| -> super::ComponentError {
-        format!("WorkDistributor task ended: {e}").into()
-    })?;
     Ok(())
 }
 

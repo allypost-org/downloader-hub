@@ -223,7 +223,7 @@ fn media_urls_from_post_data(
         .get("imagePost")
         .and_then(|x| x.get("images"))
         .and_then(|x| x.as_array())
-        .map(|images| {
+        .map_or_default(|images| {
             images
                 .iter()
                 .filter_map(|image| {
@@ -236,8 +236,7 @@ fn media_urls_from_post_data(
                 })
                 .map(|url| download_info(ctx, url, &page.final_url, &page.cookies))
                 .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+        });
 
     if image_urls.is_empty() {
         return Err("Failed to get media urls from post data".to_string());

@@ -1,4 +1,4 @@
-import { v } from "convex/values";
+import { getConvexSize, getDocumentSize, v } from "convex/values";
 import {
   internalMutation as rawInternalMutation,
   mutation as rawMutation,
@@ -43,6 +43,12 @@ const MAX_WAITING_FOR_REQUESTER_IDLE_TIME_MS = 15 * 60 * 1_000;
 // slightly shorter operation timeout so it can release the lease itself.
 const MAX_DELIVERING_IDLE_TIME_MS = 10 * 60 * 1_000;
 const MAX_TRIES = 5;
+const MAX_REFUSALS = 20;
+const MAX_REFUSAL_DETAILS = 20;
+const MAX_REFUSAL_BYTES = 12 * 1024;
+const MAX_REFUSAL_HISTORY_BYTES = 32 * 1024;
+const MAX_DOCUMENT_BYTES = 1024 * 1024;
+const REFUSAL_DOCUMENT_HEADROOM_BYTES = 4 * 1024;
 
 const requestDataReturn = {
   requestId: v.id(requestsId),
@@ -80,10 +86,13 @@ export const get = query({
   args: {
     requestId: v.id(requestsId),
   },
-  returns: v.union(v.object(requestDataReturn), v.null()),
+  returns: v.union(
+    v.object({ ...requestDataReturn, refusals: requests.refusals }),
+    v.null(),
+  ),
   handler: async (ctx, args) => {
     const row = await ctx.db.get(args.requestId);
-    return row ? toRequestData(row) : null;
+    return row ? { ...toRequestData(row), refusals: row.refusals } : null;
   },
 });
 
@@ -175,20 +184,7 @@ export const getFirstAvailable = query({
       return null;
     }
 
-    return {
-      requestId: row._id,
-      requester: row.requester,
-      info: row.info,
-      metadata: row.metadata,
-      status: row.status,
-      errors: row.errors,
-      refusedBy: row.refusedBy ?? [],
-      idempotencyKey: row.idempotencyKey,
-      lastModified: row.lastModified,
-      createdAt: row._creationTime,
-      orderedBy: row.orderedBy,
-      orderedIn: row.orderedIn,
-    };
+    return toRequestData(row);
   },
 });
 
@@ -204,20 +200,7 @@ export const getAllAvailable = query({
 
     return rows
       .filter((row) => row.workKind !== "accountRefresh")
-      .map((row) => ({
-        requestId: row._id,
-        requester: row.requester,
-        info: row.info,
-        metadata: row.metadata,
-        status: row.status,
-        errors: row.errors,
-        refusedBy: row.refusedBy ?? [],
-        idempotencyKey: row.idempotencyKey,
-        lastModified: row.lastModified,
-        createdAt: row._creationTime,
-        orderedBy: row.orderedBy,
-        orderedIn: row.orderedIn,
-      }));
+      .map(toRequestData);
   },
 });
 
@@ -237,20 +220,7 @@ export const getAvailableAccountRefresh = query({
 
     return rows
       .filter((row) => refreshTargetsPlatform(row.info, args.platform))
-      .map((row) => ({
-        requestId: row._id,
-        requester: row.requester,
-        info: row.info,
-        metadata: row.metadata,
-        status: row.status,
-        errors: row.errors,
-        refusedBy: row.refusedBy ?? [],
-        idempotencyKey: row.idempotencyKey,
-        lastModified: row.lastModified,
-        createdAt: row._creationTime,
-        orderedBy: row.orderedBy,
-        orderedIn: row.orderedIn,
-      }));
+      .map(toRequestData);
   },
 });
 
@@ -321,20 +291,7 @@ export const getMineInProgress = query({
       (row) => row.status.Type === "failed" && row.status.at >= failedCutoff,
     );
 
-    return [...rows, ...recentFailed].map((row) => ({
-      requestId: row._id,
-      requester: row.requester,
-      info: row.info,
-      metadata: row.metadata,
-      status: row.status,
-      errors: row.errors,
-      refusedBy: row.refusedBy ?? [],
-      idempotencyKey: row.idempotencyKey,
-      lastModified: row.lastModified,
-      createdAt: row._creationTime,
-      orderedBy: row.orderedBy,
-      orderedIn: row.orderedIn,
-    }));
+    return [...rows, ...recentFailed].map(toRequestData);
   },
 });
 
@@ -413,20 +370,10 @@ export const take = mutation({
     });
 
     return {
+      ...toRequestData(row),
       ok: true,
       code: "Ok",
-      requestId: row._id,
-      requester: row.requester,
-      info: row.info,
-      metadata: row.metadata,
       status,
-      errors: row.errors,
-      refusedBy: row.refusedBy ?? [],
-      idempotencyKey: row.idempotencyKey,
-      lastModified: row.lastModified,
-      createdAt: row._creationTime,
-      orderedBy: row.orderedBy,
-      orderedIn: row.orderedIn,
     } as const;
   },
 });
@@ -778,6 +725,8 @@ export const refuse = mutation({
   args: {
     requestId: v.id(requestsId),
     takerId: requestInProgress.by,
+    reason: v.optional(v.string()),
+    details: v.optional(v.array(v.string())),
   },
   returns: v.union(
     v.object({
@@ -816,14 +765,55 @@ export const refuse = mutation({
     const refusedBy = row.refusedBy?.includes(args.takerId)
       ? row.refusedBy
       : [...(row.refusedBy ?? []), args.takerId];
+    const at = BigInt(Date.now());
+    const patch = {
+      status: { Type: "pending" } as const,
+      tries,
+      refusedBy,
+      lastModified: at,
+      errors: [],
+    };
+    const latest = {
+      by: args.takerId,
+      at,
+      reason: args.reason?.slice(0, 512) || "No reason given",
+      details: [] as string[],
+    };
+    const refusals: (typeof latest)[] = [];
+    // Leave room for the next worker lease and its status fields.
+    let remaining = Math.min(
+      MAX_REFUSAL_HISTORY_BYTES - getConvexSize(refusals),
+      MAX_DOCUMENT_BYTES -
+        REFUSAL_DOCUMENT_HEADROOM_BYTES -
+        getDocumentSize({ ...row, ...patch, refusals }),
+    );
+    const latestBytes = getConvexSize(latest);
+    if (remaining >= latestBytes) {
+      let detailBudget = Math.min(remaining, MAX_REFUSAL_BYTES) - latestBytes;
+      remaining -= latestBytes;
+      for (const detail of (args.details ?? []).slice(0, MAX_REFUSAL_DETAILS)) {
+        const bytes = getConvexSize(detail);
+        if (bytes <= detailBudget) {
+          latest.details.push(detail);
+          detailBudget -= bytes;
+          remaining -= bytes;
+        }
+      }
+      refusals.push(latest);
+    }
+    for (const previous of (row.refusals ?? [])
+      .slice(1 - MAX_REFUSALS)
+      .reverse()) {
+      const bytes = getConvexSize(previous);
+      if (bytes > remaining) break;
+      refusals.push(previous);
+      remaining -= bytes;
+    }
 
     await Promise.all([
       ctx.db.patch(args.requestId, {
-        status: { Type: "pending" },
-        tries,
-        refusedBy,
-        lastModified: BigInt(Date.now()),
-        errors: [],
+        ...patch,
+        refusals: refusals.length > 0 ? refusals.reverse() : undefined,
       }),
       ctx.scheduler.cancel(row.status.CleanupId),
     ]);
@@ -1447,6 +1437,7 @@ export const clearRefusals = mutation({
 
     await ctx.db.patch(args.requestId, {
       refusedBy: [],
+      refusals: [],
       tries: 0n,
       lastModified: BigInt(Date.now()),
     });
@@ -1841,6 +1832,7 @@ export const retry = mutation({
       tries: 0n,
       errors: [],
       refusedBy: [],
+      refusals: [],
       lastModified: BigInt(Date.now()),
     });
 

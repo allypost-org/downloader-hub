@@ -252,15 +252,13 @@ impl YtDlpOptions {
 
 impl From<YtDlpOptions> for DownloaderOptions {
     fn from(val: YtDlpOptions) -> Self {
-        serde_json::to_value(val)
-            .map(|x| {
-                x.as_object()
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect()
-            })
-            .unwrap_or_default()
+        serde_json::to_value(val).map_or_default(|x| {
+            x.as_object()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .collect()
+        })
     }
 }
 

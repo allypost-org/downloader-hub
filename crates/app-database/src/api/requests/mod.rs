@@ -77,6 +77,8 @@ pub struct RequestInfoResponse {
     pub errors: Arc<[Arc<str>]>,
     #[serde(rename = "refusedBy", default)]
     pub refused_by: Arc<[Arc<str>]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusals: Option<Arc<[RequestRefusal]>>,
     #[serde(default)]
     pub idempotency_key: Option<String>,
     #[serde(with = "crate::helpers::serde::bigint")]
@@ -87,6 +89,17 @@ pub struct RequestInfoResponse {
     pub ordered_by: Option<AccountUserRef>,
     #[serde(default)]
     pub ordered_in: Option<AccountPlaceRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestRefusal {
+    pub by: Arc<str>,
+    #[serde(with = "crate::helpers::serde::bigint")]
+    pub at: u64,
+    pub reason: Arc<str>,
+    #[serde(default)]
+    pub details: Arc<[Arc<str>]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -309,10 +322,22 @@ impl Database {
         &self,
         request_id: Arc<str>,
         taker_id: Arc<str>,
+        reason: &str,
+        details: &[Arc<str>],
     ) -> Result<RefuseResult, DatabaseError> {
         DatabaseRequest::named("requests:refuse")
             .with_arg("requestId", request_id.as_ref())
             .with_arg("takerId", taker_id.as_ref())
+            .with_arg("reason", reason)
+            .with_arg(
+                "details",
+                convex::Value::Array(
+                    details
+                        .iter()
+                        .map(|d| convex::Value::from(d.as_ref()))
+                        .collect(),
+                ),
+            )
             .mutate(self)
             .await
     }

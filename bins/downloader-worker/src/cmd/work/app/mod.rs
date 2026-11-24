@@ -18,7 +18,10 @@ use app_peer_comms::{
 use arc_swap::ArcSwapOption;
 use tracing::{debug, error, info, instrument};
 
-use crate::cmd::{CmdResult, work::rpc};
+use crate::cmd::{
+    CmdResult,
+    work::rpc::{self, RefuseReason},
+};
 
 pub(super) mod broadcaster;
 pub(super) mod helpers;
@@ -151,20 +154,30 @@ pub async fn run(
             }
         };
 
-        if can_process(&actions, &work_request).await {
-            debug!(id = %work_request.request_id(), "Processing work item");
-            process::process_work_request(
-                actions.clone(),
-                peering.clone(),
-                broadcaster.clone(),
-                loop_state.clone(),
-                work_request,
-            )
-            .await;
-        } else {
-            debug!(id = %work_request.request_id(), "Cannot process work item; refusing");
-            if let Err(e) = rpc.refuse_work_item(work_request.request_id()).await {
-                error!(?e, "refuse_work_item failed");
+        match can_process(&actions, &work_request).await {
+            Ok(()) => {
+                debug!(id = %work_request.request_id(), "Processing work item");
+                process::process_work_request(
+                    actions.clone(),
+                    peering.clone(),
+                    broadcaster.clone(),
+                    loop_state.clone(),
+                    work_request,
+                )
+                .await;
+            }
+            Err(reason) => {
+                debug!(
+                    id = %work_request.request_id(),
+                    ?reason,
+                    "Cannot process work item; refusing"
+                );
+                if let Err(e) = rpc
+                    .refuse_work_item(work_request.request_id(), reason)
+                    .await
+                {
+                    error!(?e, "refuse_work_item failed");
+                }
             }
         }
     }
@@ -201,28 +214,40 @@ pub(super) async fn refresh_dynamic_settings(loop_state: &WorkerLoop) {
     }
 }
 
-async fn can_process(actions: &app_actions::Actions, work_request: &WorkRequest) -> bool {
+async fn can_process(
+    actions: &app_actions::Actions,
+    work_request: &WorkRequest,
+) -> Result<(), RefuseReason> {
     match &work_request.info {
         WorkRequestInfo::DownloadAndFix(file_reference) => {
             can_process_download_and_fix(actions, file_reference).await
         }
-        WorkRequestInfo::RefreshAccountInfo(_) => false,
+        WorkRequestInfo::RefreshAccountInfo(_) => Err(RefuseReason::new(
+            "Workers do not process account refresh items",
+        )),
     }
 }
 
 async fn can_process_download_and_fix(
     actions: &app_actions::Actions,
     file_reference: &FileReference,
-) -> bool {
+) -> Result<(), RefuseReason> {
     match file_reference {
-        FileReference::BlobTicket(_) => true,
+        FileReference::BlobTicket(_) => Ok(()),
         FileReference::Url(url) => {
             debug!("Checking if worker can process URL item");
-            let Ok(req) = helpers::extract_info_request::file_url_to_extract_info_request(url)
-            else {
-                return false;
-            };
-            actions.first_available_extractor(&req).await.is_some()
+            let req = helpers::extract_info_request::file_url_to_extract_info_request(url)
+                .map_err(|e| {
+                    RefuseReason::new("Could not build an extract request from the URL")
+                        .with_details([e.to_string()])
+                })?;
+            actions
+                .first_available_extractor(&req)
+                .await
+                .map(drop)
+                .ok_or_else(|| {
+                    RefuseReason::new("No enabled extractor on this worker can handle the URL")
+                })
         }
     }
 }

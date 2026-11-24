@@ -5,7 +5,7 @@ use arc_swap::ArcSwapOption;
 use tokio::spawn;
 use tracing::{debug, error, warn};
 
-use crate::cmd::work::rpc::RpcClient;
+use crate::cmd::work::rpc::{RefuseReason, RpcClient};
 
 const RETRY_DELAYS: &[Duration] = &[
     Duration::from_millis(200),
@@ -46,17 +46,18 @@ impl Broadcaster {
         }));
     }
 
-    pub fn send_work_request_refuse(&self, request_id: Arc<str>) {
+    pub fn send_work_request_refuse(&self, request_id: Arc<str>, reason: RefuseReason) {
         let rpc = self.rpc.clone();
         spawn(deliver("work_request_refuse", move || {
             let id = request_id.clone();
+            let reason = reason.clone();
             let client = rpc.load_full();
             async move {
                 let Some(client) = client else {
                     error!("work_request_refuse dropped: RPC client not connected");
                     return Ok(());
                 };
-                client.refuse_work_item(id).await.map(drop)
+                client.refuse_work_item(id, reason).await.map(drop)
             }
         }));
     }

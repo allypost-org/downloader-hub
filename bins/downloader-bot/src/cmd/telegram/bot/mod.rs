@@ -169,8 +169,7 @@ async fn answer(
             let msg_text = msg
                 .text()
                 .or_else(|| msg.caption())
-                .map(ToString::to_string)
-                .unwrap_or_default();
+                .map_or_default(ToString::to_string);
 
             match BotCommand::parse(&msg_text, bot_me.username()) {
                 Ok(c) => handlers::command::handle_command(&tg, &rpc, &msg, c).await,

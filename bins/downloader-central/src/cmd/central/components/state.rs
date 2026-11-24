@@ -10,7 +10,10 @@ use app_database::{
 };
 use app_peer_comms::PeeringEndpoint;
 use arc_swap::ArcSwapOption;
-use tokio::{sync::RwLock, task::JoinHandle};
+use tokio::{
+    sync::{RwLock, watch},
+    task::JoinHandle,
+};
 
 use super::rpc::{RestrictionsManager, SessionRegistry, WorkDistributor};
 
@@ -19,6 +22,7 @@ pub struct CentralState {
     pub db: OnceLock<Arc<Database>>,
     pub sessions: SessionRegistry,
     pub distributor: ArcSwapOption<WorkDistributor>,
+    pub parked_workers: watch::Sender<Vec<Arc<str>>>,
     initial_distributor_handle: Mutex<Option<JoinHandle<()>>>,
     pub restrictions: ArcSwapOption<RestrictionsManager>,
     pub log_settings: RwLock<Vec<LogSettings>>,
@@ -66,7 +70,7 @@ impl CentralState {
     }
 
     pub fn respawn_distributor(&self) -> JoinHandle<()> {
-        let (handle, join) = WorkDistributor::spawn(self.db().clone());
+        let (handle, join) = WorkDistributor::spawn(self.db().clone(), self.parked_workers.clone());
         self.distributor.store(Some(Arc::new(handle)));
         join
     }
