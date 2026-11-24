@@ -31,7 +31,6 @@ teloxide = { version = "0.17.0", default-features = false, features = ["cache-me
 thiserror.workspace = true
 tikv-jemallocator.workspace = true
 tokio.workspace = true
-tokio-tungstenite = { version = "0.30.0", features = ["rustls", "rustls-tls-webpki-roots", "url"] }
 tracing.workspace = true
 url.workspace = true
 validator.workspace = true

@@ -73,13 +73,14 @@ db-codegen:
     cd ./crates/app-database \
     && bun run convex codegen \
 
-fmt-dev: lint-fix && fmt
-    rustup run nightly cargo fmt --all \
+fmt-dev: lint-fix && fmt-parallel
+    rustup run nightly cargo fmt --all
 
-lint:
+lint: fmt-check
     cargo clippy \
         --workspace \
         --all-features \
+        --keep-going \
         -- \
         -D warnings \
 
@@ -92,8 +93,17 @@ lint-fix:
         --all-features \
         -- \
 
+[parallel]
+fmt-parallel: fmt fmt-toml
+
 fmt:
-    cargo fmt --all 2>/dev/null \
+    cargo fmt --all 2>/dev/null
+
+fmt-toml *args:
+    tombi format "$@"
+
+fmt-check: (fmt-toml '--verbose' '--check')
+    cargo fmt --all --check 2>/dev/null
 
 docker-build-all *args:
     docker buildx bake \
