@@ -1,0 +1,51 @@
+#!/bin/sh
+# Runs inside the disposable git-commitfs checkout of the staged index.
+set -eu
+
+case $# in
+    2) ;;
+    *) echo "usage: check-hook-workspace {cargo|frontend|convex} <worktree-root>" >&2
+       exit 2 ;;
+esac
+mode=$1
+root=$2
+
+# the checkout has no gitignored node_modules; point the JS packages at the
+# real worktree's installs so nothing is installed inside the checkout
+for pkg in bins/downloader-admin/frontend crates/app-database; do
+    if [ ! -d "$root/$pkg/node_modules" ]; then
+        echo "$pkg/node_modules missing; run: (cd $pkg && bun install)" >&2
+        exit 1
+    fi
+    ln -sfn "$root/$pkg/node_modules" "$pkg/node_modules"
+done
+
+case $mode in
+    frontend)
+        cd bins/downloader-admin/frontend
+        echo "==> bun install --frozen-lockfile (dry run)"
+        bun install --frozen-lockfile --dry-run > /dev/null
+        echo "==> tsc"
+        exec bun run check
+        ;;
+    convex)
+        cd crates/app-database
+        echo "==> convex tsc"
+        exec bun run typecheck
+        ;;
+esac
+
+export CARGO_TARGET_DIR="$root/target"
+# AGENTS.md: rustup's cargo must win over a distro cargo, which ignores
+# rust-toolchain.toml and has no musl std (E0463)
+PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+export PATH
+# build.rs must run: without it the checkout has no frontend/dist and the
+# RustEmbed derive fails to compile. The variable triggers on mere presence,
+# so unset rather than blank it.
+unset SKIP_FRONTEND_BUILD
+
+echo "==> Cargo.lock sync"
+cargo metadata --locked --format-version 1 > /dev/null
+echo "==> fmt-check + clippy"
+exec just lint

@@ -2,9 +2,11 @@ amends "package://github.com/jdx/hk/releases/download/v1.58.1/hk@1.58.1#/Config.
 
 hooks {
     ["pre-commit"] {
-        // cargo/frontend/convex steps validate a snapshot of the index
-        // (scripts/check-staged-tree), never the worktree, so hk itself
-        // must not stash or otherwise touch working files
+        // checks validate the staged index (scripts/check-staged-tree runs
+        // them in a git-commitfs checkout), never the worktree, so hk must
+        // not fix, stage, or stash working files
+        fix = false
+        stage = false
         stash = "none"
         steps {
             // every step reads the staged index; concurrent git diff
