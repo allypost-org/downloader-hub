@@ -3,8 +3,8 @@ use std::{sync::Arc, time::Duration};
 use app_config::common::PeerCommsAdminConfig;
 use app_helpers::futures::retry_future::RetryConfig;
 use app_peer_comms::{
-    PeeringEndpoint, irpc_iroh,
-    rpc::{AuthResult, CentralProtocol, request},
+    PeeringEndpoint,
+    rpc::{AuthenticateError, AuthenticatedClient, request},
     ticket::{self, targeted::TicketTarget},
 };
 use arc_swap::ArcSwapOption;
@@ -35,7 +35,7 @@ const LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Supervised central client: dials central, authenticates as Admin, and
 /// **reconnects automatically** when the connection drops. Exits permanently
 /// only when there is no central config or the admin API key is rejected
-/// (`AuthResult::Unauthorized`) - so a bad key never hammers central.
+/// (`AuthenticateError::Unauthorized`) - so a bad key never hammers central.
 pub async fn connect_central(
     config: PeerCommsAdminConfig,
     central_slot: Arc<ArcSwapOption<CentralClient>>,
@@ -105,33 +105,32 @@ async fn establish_once(
         Err(e) => return EstablishOutcome::Transient(e),
     };
 
-    let client = irpc_iroh::client::<CentralProtocol>(
-        pe.router.endpoint().clone(),
-        central_addr.clone(),
-        app_peer_comms::rpc::RPC_ALPN,
-    );
-
-    let auth = client
-        .rpc(request::Auth {
+    let (client, info) = match AuthenticatedClient::connect(
+        &pe,
+        central_addr,
+        request::Auth {
             api_key: api.key.clone(),
             capabilities: request::Capabilities::Admin,
             version: crate::config::Config::app_version().to_string(),
-        })
-        .await;
-
-    let info = match auth {
-        Ok(AuthResult::Ok(info)) => info,
-        Ok(AuthResult::Unauthorized) => {
+        },
+    )
+    .await
+    {
+        Ok(authenticated) => authenticated,
+        Err(AuthenticateError::Unauthorized) => {
             warn!("Central rejected the admin API key (unauthorized); not retrying");
             return EstablishOutcome::Unauthorized;
         }
-        Err(e) => {
+        Err(AuthenticateError::Transport(e)) => {
             return EstablishOutcome::Transient(format!("irpc Auth failed: {e:?}").into());
+        }
+        Err(AuthenticateError::Connect(e)) => {
+            return EstablishOutcome::Transient(e.into());
         }
     };
 
     info!(?info, "irpc admin session established");
-    let central = Arc::new(CentralClient::new(Arc::new(client), api.clone()));
+    let central = Arc::new(CentralClient::new(client, api.clone()));
     central_slot.store(Some(central.clone()));
 
     watch_until_lost(&central).await;

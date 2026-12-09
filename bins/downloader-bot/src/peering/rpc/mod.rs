@@ -3,7 +3,7 @@ use std::{collections::HashMap, sync::Arc};
 use app_config::common::PeerCommsBotTicketFromApiConfig;
 use app_database::entity::accounts::{AccountPlaceRef, AccountUserRef, Platform};
 use app_peer_comms::{
-    IrohEndpointAddr, PeeringEndpoint, irpc, irpc_iroh,
+    IrohEndpointAddr, PeeringEndpoint, irpc,
     message::v1::{
         central::{
             ack_delivery_result::WorkRequestAckResult, add_errors_result::AddErrorsResult,
@@ -18,14 +18,14 @@ use app_peer_comms::{
         },
         common::request_info::RequestInfo,
     },
-    rpc::{AuthResult, CentralProtocol, RPC_ALPN, request},
+    rpc::{AuthenticateError, AuthenticatedClient, request},
 };
-use arc_swap::ArcSwapOption;
+use arc_swap::ArcSwap;
 
 use crate::peering::reconnect::ReconnectCoordinator;
 
 pub struct RpcClient {
-    inner: ArcSwapOption<irpc::Client<CentralProtocol>>,
+    inner: ArcSwap<AuthenticatedClient>,
     api_key: Arc<str>,
     capabilities: request::Capabilities,
     peering: Arc<PeeringEndpoint>,
@@ -46,7 +46,7 @@ impl RpcClient {
         );
 
         Ok(Arc::new(Self {
-            inner: ArcSwapOption::from(Some(client)),
+            inner: ArcSwap::from(client),
             api_key,
             capabilities,
             peering,
@@ -75,7 +75,7 @@ impl RpcClient {
             )
             .await?,
         );
-        self.inner.store(Some(client));
+        self.inner.store(client);
         Ok(())
     }
 
@@ -84,29 +84,32 @@ impl RpcClient {
         api_key: &Arc<str>,
         central_addr: IrohEndpointAddr,
         capabilities: &request::Capabilities,
-    ) -> Result<irpc::Client<CentralProtocol>, Box<dyn std::error::Error + Send + Sync>> {
-        let endpoint = peering.router.endpoint().clone();
-        let client = irpc_iroh::client::<CentralProtocol>(endpoint, central_addr, RPC_ALPN);
-
-        match client
-            .rpc(request::Auth {
+    ) -> Result<AuthenticatedClient, Box<dyn std::error::Error + Send + Sync>> {
+        let client = match AuthenticatedClient::connect(
+            peering,
+            central_addr,
+            request::Auth {
                 api_key: api_key.clone(),
                 capabilities: capabilities.clone(),
                 version: crate::config::Config::app_version().to_string(),
-            })
-            .await?
+            },
+        )
+        .await
         {
-            AuthResult::Ok(info) => {
+            Ok((client, info)) => {
                 tracing::info!(?info, "irpc session established");
+                client
             }
-            AuthResult::Unauthorized => {
+            Err(AuthenticateError::Unauthorized) => {
                 tracing::error!(
                     "irpc authentication rejected; the API key is likely revoked or expired. \
                      Terminating."
                 );
                 std::process::exit(1);
             }
-        }
+            Err(AuthenticateError::Transport(e)) => return Err(e.into()),
+            Err(AuthenticateError::Connect(e)) => return Err(e.into()),
+        };
 
         Ok(client)
     }
@@ -116,10 +119,8 @@ impl RpcClient {
         self.peering.clone()
     }
 
-    fn client(&self) -> Arc<irpc::Client<CentralProtocol>> {
-        self.inner
-            .load_full()
-            .expect("downloader-bot RPC client not connected")
+    fn client(&self) -> Arc<AuthenticatedClient> {
+        self.inner.load_full()
     }
 }
 

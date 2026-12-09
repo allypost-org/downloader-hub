@@ -1,22 +1,17 @@
-use std::sync::Arc;
-
 use app_config::common::PeerCommsAdminApiConfig;
 use app_peer_comms::{
     irpc,
-    rpc::{CentralProtocol, request},
+    rpc::{AuthenticatedClient, request},
 };
 
 pub struct CentralClient {
-    rpc: Arc<irpc::Client<CentralProtocol>>,
+    rpc: AuthenticatedClient,
     api: PeerCommsAdminApiConfig,
 }
 
 impl CentralClient {
     #[must_use]
-    pub const fn new(
-        rpc: Arc<irpc::Client<CentralProtocol>>,
-        api: PeerCommsAdminApiConfig,
-    ) -> Self {
+    pub const fn new(rpc: AuthenticatedClient, api: PeerCommsAdminApiConfig) -> Self {
         Self { rpc, api }
     }
 

@@ -1,16 +1,15 @@
 use std::sync::Arc;
 
 use app_peer_comms::{
-    IrohEndpointAddr, PeeringEndpoint, irpc, irpc_iroh,
+    IrohEndpointAddr, PeeringEndpoint, irpc,
     message::v1::central::{
         add_errors_result::AddErrorsResult, fail_result::FailResult,
         get_work_item_result::GetWorkItemResult,
         move_to_waiting_for_requester_result::MoveToWaitingForRequesterResult,
         take_result::FreeResult, update_status_message_result::UpdateStatusMessageResult,
     },
-    rpc::{AuthResult, CentralProtocol, RPC_ALPN, request},
+    rpc::{AuthenticateError, AuthenticatedClient, request},
 };
-use arc_swap::ArcSwapOption;
 
 #[derive(Debug, Clone)]
 pub struct RefuseReason {
@@ -49,7 +48,7 @@ impl RefuseReason {
 }
 
 pub struct RpcClient {
-    inner: ArcSwapOption<irpc::Client<CentralProtocol>>,
+    client: AuthenticatedClient,
 }
 
 impl RpcClient {
@@ -59,42 +58,37 @@ impl RpcClient {
         central_addr: IrohEndpointAddr,
         capabilities: request::Capabilities,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let endpoint = peering.router.endpoint().clone();
-        let client = irpc_iroh::client::<CentralProtocol>(endpoint, central_addr, RPC_ALPN);
-
-        match client
-            .rpc(request::Auth {
+        let client = match AuthenticatedClient::connect(
+            peering,
+            central_addr,
+            request::Auth {
                 api_key,
                 capabilities,
                 version: crate::config::Config::app_version().to_string(),
-            })
-            .await?
+            },
+        )
+        .await
         {
-            AuthResult::Ok(info) => {
+            Ok((client, info)) => {
                 tracing::info!(?info, "irpc session established");
+                client
             }
-            AuthResult::Unauthorized => {
+            Err(AuthenticateError::Unauthorized) => {
                 tracing::error!(
                     "irpc authentication rejected; the API key is likely revoked or expired. \
                      Terminating."
                 );
                 std::process::exit(1);
             }
-        }
+            Err(AuthenticateError::Transport(e)) => return Err(e.into()),
+            Err(AuthenticateError::Connect(e)) => return Err(e.into()),
+        };
 
-        Ok(Self {
-            inner: ArcSwapOption::from(Some(Arc::new(client))),
-        })
-    }
-
-    fn client(&self) -> Arc<irpc::Client<CentralProtocol>> {
-        self.inner
-            .load_full()
-            .expect("downloader-worker RPC client not connected")
+        Ok(Self { client })
     }
 
     pub async fn get_work_item(&self) -> Result<GetWorkItemResult, irpc::Error> {
-        self.client().rpc(request::GetWorkItem).await
+        self.client.rpc(request::GetWorkItem).await
     }
 
     pub async fn refuse_work_item(
@@ -102,7 +96,7 @@ impl RpcClient {
         request_id: Arc<str>,
         reason: RefuseReason,
     ) -> Result<FreeResult, irpc::Error> {
-        self.client()
+        self.client
             .rpc(request::RefuseWorkItemWithReason {
                 request_id,
                 reason: reason.reason,
@@ -112,19 +106,19 @@ impl RpcClient {
     }
 
     pub async fn heartbeat(&self) -> Result<(), irpc::Error> {
-        self.client().rpc(request::Heartbeat).await
+        self.client.rpc(request::Heartbeat).await
     }
 
     pub async fn get_log_settings(&self) -> Result<request::LogSettingsResult, irpc::Error> {
-        self.client().rpc(request::GetLogSettings).await
+        self.client.rpc(request::GetLogSettings).await
     }
 
     pub async fn get_secrets(&self) -> Result<request::SecretsResult, irpc::Error> {
-        self.client().rpc(request::GetSecrets).await
+        self.client.rpc(request::GetSecrets).await
     }
 
     pub async fn work_request_free(&self, request_id: Arc<str>) -> Result<FreeResult, irpc::Error> {
-        self.client()
+        self.client
             .rpc(request::WorkRequestFree { request_id })
             .await
     }
@@ -134,7 +128,7 @@ impl RpcClient {
         request_id: Arc<str>,
         message: Arc<str>,
     ) -> Result<UpdateStatusMessageResult, irpc::Error> {
-        self.client()
+        self.client
             .rpc(request::WorkRequestUpdateStatus {
                 request_id,
                 message,
@@ -147,7 +141,7 @@ impl RpcClient {
         request_id: Arc<str>,
         errors: Vec<String>,
     ) -> Result<AddErrorsResult, irpc::Error> {
-        self.client()
+        self.client
             .rpc(request::WorkRequestAddErrors { request_id, errors })
             .await
     }
@@ -157,7 +151,7 @@ impl RpcClient {
         request_id: Arc<str>,
         files_data: Vec<app_peer_comms::message::v1::common::file::FileReference>,
     ) -> Result<MoveToWaitingForRequesterResult, irpc::Error> {
-        self.client()
+        self.client
             .rpc(request::WorkRequestMoveToWaiting {
                 request_id,
                 files_data,
@@ -170,7 +164,7 @@ impl RpcClient {
         request_id: Arc<str>,
         reason: Arc<str>,
     ) -> Result<FailResult, irpc::Error> {
-        self.client()
+        self.client
             .rpc(request::WorkRequestFail { request_id, reason })
             .await
     }

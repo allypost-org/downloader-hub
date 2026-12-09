@@ -39,7 +39,7 @@ use app_peer_comms::{
         work_request_watch_event::WorkRequestWatchEvent,
     },
     rpc::{
-        AuthResult, CentralProtocol, CentralRequest,
+        AuthResult, AuthedInfo, CentralProtocol, CentralRequest,
         request::{Capabilities, LogSettingsResult, SecretsResult},
     },
 };
@@ -114,11 +114,88 @@ impl CentralRpcServer {
     }
 }
 
-struct AuthOutcome {
-    result: AuthResult,
-    session_id: Option<u64>,
-    authed_id: Option<Arc<str>>,
-    role: Option<AuthedForRole>,
+struct AwaitingAuth;
+
+#[derive(Clone)]
+struct Authenticated {
+    session_id: u64,
+    authed_id: Arc<str>,
+    role: AuthedForRole,
+}
+
+struct RpcConnection<'a, State> {
+    server: &'a CentralRpcServer,
+    conn: &'a Connection,
+    state: State,
+}
+
+impl<State: Sync> RpcConnection<'_, State> {
+    async fn read_request(&self) -> Option<CentralRequest> {
+        match irpc_iroh::read_request::<CentralProtocol>(self.conn).await {
+            Ok(msg) => msg,
+            Err(e) => {
+                debug!(?e, "irpc connection lost");
+                None
+            }
+        }
+    }
+}
+
+impl<'a> RpcConnection<'a, AwaitingAuth> {
+    async fn authenticate(self) -> Option<RpcConnection<'a, Authenticated>> {
+        let msg = self.read_request().await?;
+        let CentralRequest::Auth(req) = msg else {
+            self.conn.close(1u32.into(), b"unauthenticated");
+            return None;
+        };
+        let WithChannels { inner, tx, .. } = req;
+        let auth = self
+            .server
+            .handle_auth(inner.api_key, inner.capabilities, inner.version, self.conn)
+            .await;
+        let Some((state, info)) = auth else {
+            let _ = tx.send(AuthResult::Unauthorized).await;
+            self.conn.close(1u32.into(), b"unauthorized");
+            return None;
+        };
+        let _ = tx.send(AuthResult::Ok(info)).await;
+        info!(authed = ?state.authed_id, role = %state.role, "irpc connection authenticated");
+        Some(RpcConnection {
+            server: self.server,
+            conn: self.conn,
+            state,
+        })
+    }
+}
+
+impl RpcConnection<'_, Authenticated> {
+    async fn serve(self) {
+        let in_flight = Arc::new(Semaphore::new(INFLIGHT_LIMIT));
+        while let Some(req) = self.read_request().await {
+            if matches!(req, CentralRequest::Auth(_)) {
+                self.conn.close(1u32.into(), b"already authenticated");
+                break;
+            }
+            let permit = match in_flight.clone().acquire_owned().await {
+                Ok(p) => p,
+                Err(e) => {
+                    warn!(?e, "in-flight semaphore closed");
+                    break;
+                }
+            };
+            let server = self.server.clone();
+            let conn = self.conn.clone();
+            let state = self.state.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                server.dispatch(req, state, conn).await;
+            });
+        }
+
+        let id = self.state.session_id;
+        self.server.state.distributor().disconnect(id).await;
+        self.server.state.sessions.unregister(id);
+    }
 }
 
 impl ProtocolHandler for CentralRpcServer {
@@ -128,68 +205,13 @@ impl ProtocolHandler for CentralRpcServer {
         tracing::Span::current().record("remote", tracing::field::display(remote.fmt_short()));
         debug!("irpc connection accepted");
 
-        let mut session: Option<(u64, Arc<str>, AuthedForRole)> = None;
-        let in_flight = Arc::new(Semaphore::new(INFLIGHT_LIMIT));
-
-        loop {
-            let msg = match irpc_iroh::read_request::<CentralProtocol>(&conn).await {
-                Ok(Some(msg)) => msg,
-                Ok(None) => break,
-                Err(e) => {
-                    debug!(?e, "irpc connection lost");
-                    break;
-                }
-            };
-
-            match msg {
-                CentralRequest::Auth(req) => {
-                    if session.is_some() {
-                        conn.close(1u32.into(), b"already authenticated");
-                        break;
-                    }
-                    let WithChannels { inner, tx, .. } = req;
-                    let outcome = self
-                        .handle_auth(inner.api_key, inner.capabilities, inner.version, &conn)
-                        .await;
-                    let _ = tx.send(outcome.result).await;
-                    match (outcome.session_id, outcome.authed_id, outcome.role) {
-                        (Some(id), Some(authed), Some(role)) => {
-                            info!(?authed, role = %role, "irpc connection authenticated");
-                            session = Some((id, authed, role));
-                        }
-                        _ => {
-                            conn.close(1u32.into(), b"unauthorized");
-                            break;
-                        }
-                    }
-                }
-                req => {
-                    let Some((session_id, authed_id, role)) = session.clone() else {
-                        conn.close(1u32.into(), b"unauthenticated");
-                        break;
-                    };
-                    let permit = match in_flight.clone().acquire_owned().await {
-                        Ok(p) => p,
-                        Err(e) => {
-                            warn!(?e, "in-flight semaphore closed");
-                            break;
-                        }
-                    };
-                    let server = self.clone();
-                    let conn = conn.clone();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        server
-                            .dispatch(req, session_id, authed_id, role, conn)
-                            .await;
-                    });
-                }
-            }
-        }
-
-        if let Some((id, _, _)) = session {
-            self.state.distributor().disconnect(id).await;
-            self.state.sessions.unregister(id);
+        let connection = RpcConnection {
+            server: self,
+            conn: &conn,
+            state: AwaitingAuth,
+        };
+        if let Some(authenticated) = connection.authenticate().await {
+            authenticated.serve().await;
         }
         let _ = conn.closed().await;
         Ok(())
@@ -203,7 +225,7 @@ impl CentralRpcServer {
         capabilities: Capabilities,
         version: String,
         conn: &Connection,
-    ) -> AuthOutcome {
+    ) -> Option<(Authenticated, AuthedInfo)> {
         let db = self.state.db();
         match db.authed_get_info_by_token(api_key).await {
             Ok(AuthedInfoResponse::Authorized(info)) => {
@@ -218,50 +240,40 @@ impl CentralRpcServer {
                     info.expires_at,
                 );
                 metrics::auth_ok();
-                let session_info = app_peer_comms::rpc::AuthedInfo {
+                let session_info = AuthedInfo {
                     id: info.id.clone(),
                     role: (&role).into(),
                     expires_at: info.expires_at,
                 };
-                AuthOutcome {
-                    result: AuthResult::Ok(session_info),
-                    session_id: Some(id),
-                    authed_id: Some(info.id),
-                    role: Some(role),
-                }
+                Some((
+                    Authenticated {
+                        session_id: id,
+                        authed_id: info.id,
+                        role,
+                    },
+                    session_info,
+                ))
             }
             Ok(AuthedInfoResponse::NotAuthorized { error }) => {
                 warn!(%error, "irpc auth rejected");
                 metrics::auth_unauthorized();
-                AuthOutcome {
-                    result: AuthResult::Unauthorized,
-                    session_id: None,
-                    authed_id: None,
-                    role: None,
-                }
+                None
             }
             Err(e) => {
                 error!(?e, "irpc auth DB lookup failed");
                 metrics::auth_unauthorized();
-                AuthOutcome {
-                    result: AuthResult::Unauthorized,
-                    session_id: None,
-                    authed_id: None,
-                    role: None,
-                }
+                None
             }
         }
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn dispatch(
-        &self,
-        req: CentralRequest,
-        session_id: u64,
-        authed_id: Arc<str>,
-        role: AuthedForRole,
-        conn: Connection,
-    ) {
+    async fn dispatch(&self, req: CentralRequest, session: Authenticated, conn: Connection) {
+        let Authenticated {
+            session_id,
+            authed_id,
+            role,
+        } = session;
         let is_worker = matches!(role, AuthedForRole::Worker);
         let is_bot = matches!(role, AuthedForRole::Bot);
         let is_admin = matches!(role, AuthedForRole::Admin);
