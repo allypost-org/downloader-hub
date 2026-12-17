@@ -25,6 +25,8 @@ pub struct StatusMessage {
     #[serde(default)]
     max_filesize: Option<Size>,
     #[serde(skip)]
+    job_id: Option<Arc<str>>,
+    #[serde(skip)]
     bot: Option<Arc<DiscordBot>>,
 }
 
@@ -42,6 +44,7 @@ impl StatusMessage {
             status_msg_id,
             last_content: None,
             max_filesize: None,
+            job_id: None,
             bot: None,
         }
     }
@@ -55,6 +58,18 @@ impl StatusMessage {
     pub fn with_bot(mut self, bot: Arc<DiscordBot>) -> Self {
         self.bot = Some(bot);
         self
+    }
+
+    pub fn with_job_id(mut self, job_id: Arc<str>) -> Self {
+        self.job_id = Some(job_id);
+        self
+    }
+
+    fn render(&self, body: &str) -> String {
+        let Some(job_id) = &self.job_id else {
+            return body.to_string();
+        };
+        format!("{body}\n---\nJob ID: `{job_id}`")
     }
 
     pub const fn channel_id(&self) -> ChannelId {
@@ -98,15 +113,17 @@ impl StatusMessage {
     }
 
     async fn try_send_sub_message(&self, text: &str) -> Result<Self, Box<serenity::Error>> {
-        let new_msg = self.try_send_additional_message(text).await?;
+        let text = self.render(text);
+        let new_msg = self.send_rendered_message(&text).await?;
 
         Ok(Self {
             channel_id: new_msg.channel_id,
             msg_id: self.msg_id,
             author_id: self.author_id,
             status_msg_id: Some(new_msg.id),
-            last_content: Some(text.to_string()),
+            last_content: Some(text),
             max_filesize: self.max_filesize,
+            job_id: self.job_id.clone(),
             bot: self.bot.clone(),
         })
     }
@@ -119,6 +136,10 @@ impl StatusMessage {
         &self,
         text: &str,
     ) -> Result<Message, Box<serenity::Error>> {
+        self.send_rendered_message(&self.render(text)).await
+    }
+
+    async fn send_rendered_message(&self, text: &str) -> Result<Message, Box<serenity::Error>> {
         trace!(channel_id = ?self.channel_id, "Sending additional message");
         let builder = CreateMessage::new()
             .content(text)
@@ -144,15 +165,16 @@ impl StatusMessage {
     }
 
     async fn try_update_message(&mut self, text: &str) -> Result<(), Box<serenity::Error>> {
-        if self.status_msg_id.is_some() && self.last_content.as_deref() == Some(text) {
+        let text = self.render(text);
+        if self.status_msg_id.is_some() && self.last_content.as_deref() == Some(text.as_str()) {
             trace!(channel_id = ?self.channel_id, "Status message unchanged, skipping edit");
             return Ok(());
         }
 
         let Some(msg_id) = self.status_msg_id else {
-            let status_msg = self.try_send_additional_message(text).await?;
+            let status_msg = self.send_rendered_message(&text).await?;
             self.status_msg_id = Some(status_msg.id);
-            self.last_content = Some(text.to_string());
+            self.last_content = Some(text);
 
             trace!(
                 channel_id = ?self.channel_id,
@@ -162,7 +184,7 @@ impl StatusMessage {
             return Ok(());
         };
 
-        let builder = EditMessage::new().content(text);
+        let builder = EditMessage::new().content(&text);
         let res = self
             .channel_id
             .edit_message(self.http(), msg_id, builder)
@@ -189,7 +211,7 @@ impl StatusMessage {
             return Err(Box::new(e));
         }
 
-        self.last_content = Some(text.to_string());
+        self.last_content = Some(text);
         trace!(
             channel_id = ?self.channel_id,
             msg_id = ?msg_id,

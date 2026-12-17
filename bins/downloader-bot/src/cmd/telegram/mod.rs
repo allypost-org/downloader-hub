@@ -104,7 +104,8 @@ async fn recover_request(
             return;
         }
     }
-    .with_bot(Arc::clone(tg));
+    .with_bot(Arc::clone(tg))
+    .with_job_id(request_id.clone());
     start_request_task(Arc::clone(rpc), request_id, status_message, is_recovery).await;
 }
 

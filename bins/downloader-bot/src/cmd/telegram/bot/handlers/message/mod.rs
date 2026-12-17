@@ -121,11 +121,9 @@ pub async fn handle_message(
             }
         };
 
+        let mut url_status_message = url_status_message.with_job_id(result.id.clone());
         url_status_message
-            .update_message(&format!(
-                "Request added to queue with ID <code>{}</code>",
-                result.id
-            ))
+            .update_message("Request added to queue")
             .await;
 
         // Start a supervised per-request watcher for this freshly created

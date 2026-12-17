@@ -7,6 +7,7 @@ use teloxide::{
     payloads::{EditMessageTextSetters, SendMessageSetters},
     requests::Requester,
     types::{ChatId, LinkPreviewOptions, Message, MessageId, ReplyParameters},
+    utils::html,
 };
 use tracing::{debug, trace, warn};
 
@@ -24,6 +25,8 @@ pub struct StatusMessage {
     #[serde(skip)]
     last_text: Option<String>,
     #[serde(skip)]
+    job_id: Option<Arc<str>>,
+    #[serde(skip)]
     tg: Option<Arc<TelegramBot>>,
 }
 impl StatusMessage {
@@ -34,6 +37,7 @@ impl StatusMessage {
             reply_msg_id,
             max_filesize: None,
             last_text: None,
+            job_id: None,
             tg: None,
         }
     }
@@ -47,6 +51,21 @@ impl StatusMessage {
     pub fn with_bot(mut self, tg: Arc<TelegramBot>) -> Self {
         self.tg = Some(tg);
         self
+    }
+
+    pub fn with_job_id(mut self, job_id: Arc<str>) -> Self {
+        self.job_id = Some(job_id);
+        self
+    }
+
+    /// Callers pass plain text; it is HTML-escaped here because the bot sends
+    /// everything with the `Html` default parse mode.
+    fn render(&self, body: &str) -> String {
+        let body = html::escape(body);
+        match &self.job_id {
+            Some(job_id) => format!("{body}\n---\nJob ID: {}", html::code_inline(job_id)),
+            None => body,
+        }
     }
 
     pub const fn chat_id(&self) -> ChatId {
@@ -80,7 +99,8 @@ impl StatusMessage {
     }
 
     pub async fn try_send_sub_message(&self, text: &str) -> Result<Self, teloxide::RequestError> {
-        let new_msg = self.try_send_additional_message(text).await?;
+        let text = self.render(text);
+        let new_msg = self.send_rendered_message(text.clone()).await?;
 
         let Some(chat_id) = new_msg.chat_id() else {
             debug!(chat_id = ?self.chat_id, msg_id = ?self.status_msg_id(), "Failed to send additional message: Chat not found");
@@ -94,7 +114,8 @@ impl StatusMessage {
             msg_id: self.msg_id,
             reply_msg_id: Some(new_msg.id),
             max_filesize: self.max_filesize,
-            last_text: Some(text.to_string()),
+            last_text: Some(text),
+            job_id: self.job_id.clone(),
             tg: self.tg.clone(),
         })
     }
@@ -107,11 +128,15 @@ impl StatusMessage {
         &self,
         text: &str,
     ) -> Result<Message, teloxide::RequestError> {
+        self.send_rendered_message(self.render(text)).await
+    }
+
+    async fn send_rendered_message(&self, text: String) -> Result<Message, teloxide::RequestError> {
         trace!(?self.chat_id, "Sending additional message");
         let tg = self.bot_arc();
         try_send_to_retrying(
             self.chat_id,
-            (text.to_string(), self.msg_id),
+            (text, self.msg_id),
             Box::new(move |chat_id, (text, msg_id)| {
                 let tg = Arc::clone(&tg);
                 async move {
@@ -145,7 +170,8 @@ impl StatusMessage {
     }
 
     pub async fn try_update_message(&mut self, text: &str) -> Result<(), teloxide::RequestError> {
-        if self.last_text.as_deref() == Some(text) {
+        let text = self.render(text);
+        if self.last_text.as_deref() == Some(text.as_str()) {
             trace!(chat_id = ?self.chat_id, msg_id = ?self.status_msg_id(), "Skipped unchanged message");
             return Ok(());
         }
@@ -156,7 +182,7 @@ impl StatusMessage {
                     let tg = self.bot_arc();
                     let res = try_send_to_retrying(
                         self.chat_id,
-                        text.to_string(),
+                        text.clone(),
                         Box::new(move |chat_id, text| {
                             let tg = Arc::clone(&tg);
                             async move {
@@ -190,7 +216,7 @@ impl StatusMessage {
                             teloxide::ApiError::MessageNotModified
                         ))
                     ) {
-                        self.last_text = Some(text.to_string());
+                        self.last_text = Some(text);
                         return Ok(());
                     }
 
@@ -199,16 +225,16 @@ impl StatusMessage {
                         continue;
                     }
 
-                    self.last_text = Some(text.to_string());
+                    self.last_text = Some(text);
                     trace!(chat_id = ?self.chat_id, msg_id = ?self.status_msg_id(), "Updated message");
 
                     return Ok(());
                 }
                 None => {
-                    let status_msg = self.try_send_additional_message(text).await?;
+                    let status_msg = self.send_rendered_message(text.clone()).await?;
 
                     self.reply_msg_id = Some(status_msg.id);
-                    self.last_text = Some(text.to_string());
+                    self.last_text = Some(text);
 
                     trace!(chat_id = ?self.chat_id, msg_id = ?self.status_msg_id(), "Sent additional message");
 

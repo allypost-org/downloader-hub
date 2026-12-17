@@ -56,7 +56,8 @@ async fn recover_request(rpc: &Arc<RpcClient>, bot: &Arc<DiscordBot>, req: &Work
             return;
         }
     }
-    .with_bot(Arc::clone(bot));
+    .with_bot(Arc::clone(bot))
+    .with_job_id(request_id.clone());
     trace!(
         ?request_id,
         is_recovery, "submitting recovered request to supervisor"
