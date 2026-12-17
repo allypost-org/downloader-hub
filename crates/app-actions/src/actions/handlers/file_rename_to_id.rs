@@ -1,44 +1,63 @@
 use std::{ffi::OsStr, path::PathBuf};
 
 use app_helpers::id::time_id;
-use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use tokio::fs;
 
-use super::{Action, ActionError, ActionRequest, ActionResult};
-use crate::{ActionCtx, actions::RenameToIdError};
+use crate::{
+    ActionCtx,
+    actions::{Action, ActionRequest, ActionResult},
+    handler::{HandlerError, HandlerMeta},
+};
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone)]
 pub struct RenameToId;
 
-#[async_trait::async_trait]
-#[typetag::serde]
-impl Action for RenameToId {
+#[derive(Debug, Error)]
+pub enum RenameToIdError {
+    #[error("Couldn't get file name for {0:?}")]
+    NoFileName(PathBuf),
+    #[error("Couldn't get file extension for {0:?}")]
+    NoFileExtension(PathBuf),
+    #[error("Failed to rename file: {0:?}")]
+    Rename(#[source] std::io::Error),
+}
+
+impl HandlerError for RenameToIdError {}
+
+impl HandlerMeta for RenameToId {
+    const NAME: &'static str = "RenameToId";
+
     fn description(&self) -> &'static str {
         "Rename file to match standard file naming convention \
          ($TIME_ID.$ORIGINAL_CROPPED_NAME.$EXT)"
     }
+}
+
+impl Action for RenameToId {
+    type Error = RenameToIdError;
 
     async fn run(
         &self,
         _ctx: &ActionCtx,
         request: &ActionRequest,
-    ) -> Result<ActionResult, ActionError> {
+    ) -> Result<ActionResult, RenameToIdError> {
         rename_file_to_id(request)
             .await
             .map(|x| ActionResult::path(request, x))
     }
 }
 
-pub async fn rename_file_to_id(request: &ActionRequest) -> Result<PathBuf, ActionError> {
+pub async fn rename_file_to_id(request: &ActionRequest) -> Result<PathBuf, RenameToIdError> {
     let file_path = request.file_path.as_path();
     let output_dir = request.output_dir.as_path();
     let original_file_name = match file_path.file_stem().and_then(OsStr::to_str) {
         Some(file_name) => file_name,
-        None => return Err(RenameToIdError::NoFileName(file_path.to_path_buf()).into()),
+        None => return Err(RenameToIdError::NoFileName(file_path.to_path_buf())),
     };
     let original_file_ext = match file_path.extension().and_then(OsStr::to_str) {
         Some(file_ext) => file_ext,
-        None => return Err(RenameToIdError::NoFileExtension(file_path.to_path_buf()).into()),
+        None => return Err(RenameToIdError::NoFileExtension(file_path.to_path_buf())),
     };
 
     let id = time_id();

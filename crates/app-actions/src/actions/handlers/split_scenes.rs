@@ -1,18 +1,37 @@
 use std::{path::PathBuf, process::Stdio};
 
 use app_helpers::fs::temp_dir::TempDir;
-use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use tokio::{fs, process::Command};
 
-use super::{Action, ActionError, ActionRequest, ActionResult};
-use crate::{ActionCtx, actions::SplitScenesError};
+use crate::{
+    ActionCtx,
+    actions::{Action, ActionRequest, ActionResult},
+    handler::{HandlerError, HandlerMeta},
+};
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone)]
 pub struct SplitScenes;
 
-#[async_trait::async_trait]
-#[typetag::serde]
-impl Action for SplitScenes {
+#[derive(Debug, Error)]
+pub enum SplitScenesError {
+    #[error("Error while creating temp dir: {0:?}")]
+    TempDirCreate(#[source] std::io::Error),
+    #[error("Error while reading temp dir: {0:?}")]
+    TempDirRead(#[source] std::io::Error),
+    #[error("Scenedetect not found")]
+    ScenedetectNotFound,
+    #[error("Error while running scenedetect: {0}")]
+    ScenedetectRun(#[source] std::io::Error),
+    #[error("Scenedetect exited with error code {0:?}")]
+    ScenedetectExited(Option<i32>),
+}
+
+impl HandlerError for SplitScenesError {}
+
+impl HandlerMeta for SplitScenes {
+    const NAME: &'static str = "SplitScenes";
+
     fn description(&self) -> &'static str {
         "Detect scenes in a video and split them into separate files."
     }
@@ -20,18 +39,16 @@ impl Action for SplitScenes {
     async fn can_run(&self, ctx: &ActionCtx) -> bool {
         ctx.dependency_paths.scenedetect_path().is_some()
     }
+}
 
-    async fn can_run_for(&self, _req: &ActionRequest) -> bool {
-        true
-    }
+impl Action for SplitScenes {
+    type Error = SplitScenesError;
 
-    /// Options:
-    /// - `output-dir`: The output directory. Defaults to a temporary directory.
     async fn run(
         &self,
         ctx: &ActionCtx,
         request: &ActionRequest,
-    ) -> Result<ActionResult, ActionError> {
+    ) -> Result<ActionResult, SplitScenesError> {
         split_into_scenes(
             ctx,
             SplitVideoConfig::new(request.output_dir.clone(), request.file_path.clone()),
@@ -68,10 +85,10 @@ impl SplitVideoConfig {
 async fn split_into_scenes(
     ctx: &ActionCtx,
     config: SplitVideoConfig,
-) -> Result<Vec<PathBuf>, ActionError> {
+) -> Result<Vec<PathBuf>, SplitScenesError> {
     let scenedetect_path = match ctx.dependency_paths.scenedetect_path() {
         Some(x) => x,
-        None => return Err(SplitScenesError::ScenedetectNotFound.into()),
+        None => return Err(SplitScenesError::ScenedetectNotFound),
     };
 
     let temp_dir =
@@ -100,7 +117,7 @@ async fn split_into_scenes(
         .map_err(SplitScenesError::ScenedetectRun)?;
 
     if !output.status.success() {
-        return Err(SplitScenesError::ScenedetectExited(output.status.code()).into());
+        return Err(SplitScenesError::ScenedetectExited(output.status.code()));
     }
 
     let scenes = {

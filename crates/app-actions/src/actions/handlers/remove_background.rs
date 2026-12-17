@@ -8,31 +8,68 @@ use app_helpers::{
     futures::tryhard,
 };
 use app_requests::{
-    Client,
-    reqwest::{Body, multipart},
+    Client, ClientError,
+    reqwest::{self, Body, multipart},
 };
 use futures::StreamExt;
 use http::header;
-use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use tokio::{fs::File, io::AsyncWriteExt};
 use tokio_util::codec::{BytesCodec, FramedRead};
 use tracing::{trace, warn};
 
 use crate::{
     ActionCtx,
-    actions::{Action, ActionError, ActionRequest, ActionResult, RemoveBackgroundError},
+    actions::{Action, ActionRequest, ActionResult},
     fixers::{FixRequest, Fixer, handlers::crop_image::CropImage},
+    handler::{HandlerError, HandlerMeta},
 };
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone)]
 pub struct RemoveBackground;
 
-#[async_trait::async_trait]
-#[typetag::serde]
-impl Action for RemoveBackground {
+#[derive(Debug, Error)]
+pub enum RemoveBackgroundError {
+    #[error("Failed to create client: {0:?}")]
+    CreateClient(#[source] ClientError),
+    #[error("Failed to run remove background task: {0:?}")]
+    RunTask(#[source] reqwest::Error),
+    #[error("Failed to parse remove background response: {0:?}")]
+    ParseTaskResponse(#[source] reqwest::Error),
+    #[error("Failed to create output file: {0:?}")]
+    CreateOutput(#[source] std::io::Error),
+    #[error("Failed to download file: {0:?}")]
+    Download(#[source] reqwest::Error),
+    #[error("Failed to write to output file: {0:?}")]
+    WriteOutput(#[source] std::io::Error),
+    #[error("Failed to flush output file: {0:?}")]
+    FlushOutput(#[source] std::io::Error),
+    #[error("Failed to open file: {0:?}")]
+    OpenFile(#[source] std::io::Error),
+    #[error("Failed to get file metadata: {0:?}")]
+    FileMetadata(#[source] std::io::Error),
+    #[error("Failed to set MIME type: {0:?}")]
+    MimeType(#[source] reqwest::Error),
+    #[error("Failed to run file upload task: {0:?}")]
+    Upload(#[source] reqwest::Error),
+    #[error("Failed to parse file upload response: {0:?}")]
+    ParseUpload(#[source] reqwest::Error),
+    #[error("Failed to delete remote file: {0:?}")]
+    DeleteUpload(#[source] reqwest::Error),
+}
+
+impl HandlerError for RemoveBackgroundError {}
+
+impl HandlerMeta for RemoveBackground {
+    const NAME: &'static str = "RemoveBackground";
+
     fn description(&self) -> &'static str {
         "Remove background from image"
     }
+}
+
+impl Action for RemoveBackground {
+    type Error = RemoveBackgroundError;
 
     async fn can_run_for(&self, req: &ActionRequest) -> bool {
         let file_mime = {
@@ -52,7 +89,7 @@ impl Action for RemoveBackground {
         &self,
         ctx: &ActionCtx,
         request: &ActionRequest,
-    ) -> Result<ActionResult, ActionError> {
+    ) -> Result<ActionResult, RemoveBackgroundError> {
         trace!("Running remove background action");
         let output_file_path = request
             .output_dir
@@ -158,7 +195,7 @@ impl TempFileUpload {
     pub async fn upload(
         client: &app_requests::reqwest::Client,
         file_path: &Path,
-    ) -> Result<Self, ActionError> {
+    ) -> Result<Self, RemoveBackgroundError> {
         let form = {
             let file = {
                 let file = File::open(&file_path)

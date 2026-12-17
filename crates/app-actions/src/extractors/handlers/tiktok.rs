@@ -1,23 +1,72 @@
 use std::{collections::HashMap, sync::LazyLock};
 
-use app_requests::{Client, UrlWithMeta, reqwest::Response};
+use app_requests::{
+    Client, ClientError, UrlWithMeta, reqwest,
+    reqwest::{Response, StatusCode},
+};
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use tracing::{debug, trace};
 use url::Url;
 
-use super::{ExtractInfoRequest, ExtractedInfo, Extractor, ExtractorError};
-use crate::{ActionCtx, downloaders::handlers::generic::Generic, extractors::TiktokError};
+use crate::{
+    ActionCtx,
+    downloaders::handlers::generic::Generic,
+    extractors::{ExtractInfoRequest, ExtractedInfo, Extractor},
+    handler::{HandlerError, HandlerMeta},
+};
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone)]
 pub struct Tiktok;
 
-#[async_trait::async_trait]
-#[typetag::serde]
-impl Extractor for Tiktok {
+#[derive(Debug, Error)]
+pub enum TiktokError {
+    #[error(transparent)]
+    Client(#[from] ClientError),
+    #[error("Failed to create client: {0:?}")]
+    CreateClient(#[source] ClientError),
+    #[error("Failed to send request to tiktok: {0:?}")]
+    Send(#[source] reqwest::Error),
+    #[error("Failed to send fallback request to tiktok: {0:?}")]
+    SendFallback(#[source] reqwest::Error),
+    #[error("Got non-success status code from TikTok: {0:?}")]
+    Status(StatusCode),
+    #[error("Failed to get response body: {0:?}")]
+    Body(#[source] reqwest::Error),
+    #[error("Failed to get post data from response body: {0:?}")]
+    ParseTask(#[source] tokio::task::JoinError),
+    #[error("Failed to parse response body: {0:?}")]
+    ParseHtml(#[source] tl::ParseError),
+    #[error("Failed to find element with id __UNIVERSAL_DATA_FOR_REHYDRATION__ in response body")]
+    DataElementMissing,
+    #[error("Failed to get element with id __UNIVERSAL_DATA_FOR_REHYDRATION__ in response body")]
+    DataElementUnavailable,
+    #[error(
+        "Failed to parse post data from element with id __UNIVERSAL_DATA_FOR_REHYDRATION__: {0:?}"
+    )]
+    ParsePostData(#[source] serde_json::Error),
+    #[error("Failed to get video data from post data")]
+    NoVideoData,
+    #[error("Invalid tiktok video url: {0:?}")]
+    InvalidVideoUrl(String),
+    #[error("Failed to get media urls from post data")]
+    NoMediaUrls,
+    #[error("Failed to extract item id from tiktok url for fallback: {0:?}")]
+    NoItemId(String),
+}
+
+impl HandlerError for TiktokError {}
+
+impl HandlerMeta for Tiktok {
+    const NAME: &'static str = "Tiktok";
+
     fn description(&self) -> &'static str {
         "Get videos from TikTok posts"
     }
+}
+
+impl Extractor for Tiktok {
+    type Error = TiktokError;
 
     async fn can_handle(&self, request: &ExtractInfoRequest) -> bool {
         Self::is_post_url(&request.url)
@@ -27,7 +76,7 @@ impl Extractor for Tiktok {
         &self,
         ctx: &ActionCtx,
         request: &ExtractInfoRequest,
-    ) -> Result<ExtractedInfo, ExtractorError> {
+    ) -> Result<ExtractedInfo, Self::Error> {
         let media_urls = get_media_download_urls(ctx, request).await?;
 
         Ok(ExtractedInfo::from_urls(request, media_urls).with_preferred_downloader(Some(Generic)))

@@ -1,50 +1,78 @@
+use std::sync::Arc;
+
 use app_config::{EntryCategory, EntryId};
 use app_helpers::fs::file_time::transferable_file_times;
-pub use common::{FixRequest, FixResult, FixerError, FixerReturn, IntoFixerReturn};
-pub use handlers::ALL_FIXERS;
-use handlers::FixerInstance;
+pub use common::{FixRequest, FixResult, FixerError};
 use tracing::{Instrument, debug, trace, warn};
+
+use crate::{
+    ActionCtx,
+    handler::{HandlerCategory, HandlerError, HandlerFailure, HandlerInfo, HandlerMeta},
+};
 
 mod common;
 pub mod handlers;
 
+pub trait Fixer: HandlerMeta {
+    type Error: HandlerError;
+
+    fn can_run_for(
+        &self,
+        _ctx: &ActionCtx,
+        _request: &FixRequest,
+    ) -> impl Future<Output = bool> + Send {
+        async { true }
+    }
+
+    fn run(
+        &self,
+        ctx: &ActionCtx,
+        request: &FixRequest,
+    ) -> impl Future<Output = Result<FixResult, Self::Error>> + Send;
+
+    #[must_use]
+    fn entry_id() -> EntryId
+    where
+        Self: Sized,
+    {
+        EntryId::new(EntryCategory::Fixer, Self::NAME)
+    }
+}
+
+/// Type-erased [`Fixer`], implemented for every fixer. Don't implement it by
+/// hand.
 #[async_trait::async_trait]
-#[typetag::serde(tag = "$fixer")]
-pub trait Fixer: std::fmt::Debug + Send + Sync {
-    fn name(&self) -> &'static str {
-        self.typetag_name()
-    }
+pub trait DynFixer: HandlerInfo {
+    async fn can_run_for(&self, ctx: &ActionCtx, request: &FixRequest) -> bool;
 
-    fn entry_id(&self) -> EntryId {
-        EntryId::new(EntryCategory::Fixer, self.name())
-    }
-
-    fn description(&self) -> &'static str;
-
-    async fn can_run(&self, _ctx: &crate::ActionCtx) -> bool {
-        true
-    }
-
-    #[expect(unused_variables)]
-    async fn can_run_for(&self, ctx: &crate::ActionCtx, request: &FixRequest) -> bool {
-        true
-    }
-
-    async fn run(&self, ctx: &crate::ActionCtx, request: &FixRequest) -> FixerReturn;
+    async fn run(&self, ctx: &ActionCtx, request: &FixRequest) -> Result<FixResult, FixerError>;
 }
 
-impl app_config::AsEntryId for dyn Fixer + Send + Sync {
-    fn entry_id(&self) -> EntryId {
-        EntryId::new(EntryCategory::Fixer, self.name())
+#[async_trait::async_trait]
+impl<T: Fixer> DynFixer for T {
+    async fn can_run_for(&self, ctx: &ActionCtx, request: &FixRequest) -> bool {
+        Fixer::can_run_for(self, ctx, request).await
+    }
+
+    async fn run(&self, ctx: &ActionCtx, request: &FixRequest) -> Result<FixResult, FixerError> {
+        Fixer::run(self, ctx, request)
+            .await
+            .map_err(|e| HandlerFailure::new(T::entry_id(), e).into())
     }
 }
+
+impl HandlerCategory for dyn DynFixer {
+    const CATEGORY: EntryCategory = EntryCategory::Fixer;
+}
+
+pub type FixerEntry = Arc<dyn DynFixer>;
 
 #[tracing::instrument(skip(ctx, request))]
 pub async fn fix_file_with(
-    ctx: &crate::ActionCtx,
-    fixers: Vec<FixerInstance>,
+    ctx: &ActionCtx,
+    fixers: Vec<FixerEntry>,
     request: FixRequest,
-) -> FixerReturn {
+) -> Result<FixResult, FixerError> {
     let request = request.resolve_path()?.check_path()?;
     debug!(?request, "Fixing file");
 

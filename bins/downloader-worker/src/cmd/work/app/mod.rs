@@ -103,6 +103,8 @@ pub async fn run(
     let capabilities = Capabilities::Worker(WorkerCapabilities {
         extractors: actions
             .enabled_extractors()
+            .await
+            .iter()
             .map(|e| HandlerEntry {
                 name: e.name().to_string(),
                 description: e.description().to_string(),
@@ -110,6 +112,7 @@ pub async fn run(
             .collect(),
         downloaders: actions
             .enabled_downloaders()
+            .await
             .iter()
             .map(|d| HandlerEntry {
                 name: d.name().to_string(),

@@ -1,31 +1,47 @@
-use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+use thiserror::Error;
 use tokio::fs;
 use tracing::{debug, trace};
 
 use crate::{
     ActionCtx,
-    fixers::{
-        Fixer, FixerReturn, IntoFixerReturn,
-        common::{FileNameError, FixRequest, FixResult, FixerError},
-    },
+    fixers::{FixRequest, FixResult, Fixer},
+    handler::{HandlerError, HandlerMeta},
 };
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone)]
 pub struct FileName;
 
-#[async_trait::async_trait]
-#[typetag::serde]
-impl Fixer for FileName {
+#[derive(Debug, Error)]
+pub enum FileNameError {
+    #[error("Failed to get name for file {0:?}")]
+    NoName(PathBuf),
+    #[error("Failed to get extension for file {0:?}")]
+    NoExtension(PathBuf),
+    #[error("Failed to rename file: {0:?}")]
+    Rename(#[source] std::io::Error),
+}
+
+impl HandlerError for FileNameError {}
+
+impl HandlerMeta for FileName {
+    const NAME: &'static str = "FileName";
+
     fn description(&self) -> &'static str {
         "Fix file name to contain only approved characters."
     }
+}
 
-    async fn run(&self, _ctx: &ActionCtx, request: &FixRequest) -> FixerReturn {
+impl Fixer for FileName {
+    type Error = FileNameError;
+
+    async fn run(&self, _ctx: &ActionCtx, request: &FixRequest) -> Result<FixResult, Self::Error> {
         fix_file_name(request.clone()).await
     }
 }
 
-async fn fix_file_name(request: FixRequest) -> FixerReturn {
+async fn fix_file_name(request: FixRequest) -> Result<FixResult, FileNameError> {
     let file_path = request.file_path.clone();
     debug!("Checking file name for {file_path:?}...");
     let name = file_path.file_stem().and_then(|x| x.to_str());
@@ -36,7 +52,7 @@ async fn fix_file_name(request: FixRequest) -> FixerReturn {
             name.replace(|c: char| !c.is_ascii(), "")
         }
         None => {
-            return FileNameError::NoName(file_path.clone()).into_fixer_return();
+            return Err(FileNameError::NoName(file_path.clone()));
         }
         Some(name) => {
             debug!("File name for {name:?} is OK. Skipping...");
@@ -47,8 +63,7 @@ async fn fix_file_name(request: FixRequest) -> FixerReturn {
     let extension = file_path
         .extension()
         .and_then(|x| x.to_str())
-        .ok_or_else(|| FileNameError::NoExtension(file_path.clone()))
-        .map_err(FixerError::failed_fix)?;
+        .ok_or_else(|| FileNameError::NoExtension(file_path.clone()))?;
 
     trace!("New file name: {new_name:?} (extension: {extension:?}) for file {file_path:?}");
 
@@ -61,5 +76,4 @@ async fn fix_file_name(request: FixRequest) -> FixerReturn {
         .await
         .map(|()| FixResult::new(request, new_file_path.clone()))
         .map_err(FileNameError::Rename)
-        .map_err(FixerError::failed_fix)
 }

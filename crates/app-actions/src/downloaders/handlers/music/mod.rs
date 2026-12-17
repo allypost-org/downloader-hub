@@ -1,18 +1,17 @@
+use crate::handler::HandlerMeta;
 pub mod spotifydown;
 pub mod yams;
 
 use std::{path::PathBuf, sync::LazyLock};
 
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::warn;
 use url::Url;
 use zip::result::ZipError;
 
-use super::{DownloadRequest, Downloader, DownloaderReturn};
 use crate::{
     ActionCtx,
-    downloaders::{DownloadResult, DownloaderError},
+    downloaders::{DownloadRequest, DownloadResult, Downloader, DownloaderError, DownloaderReturn},
 };
 
 static HANDLERS: LazyLock<Vec<ProviderEntry>> = LazyLock::new(|| {
@@ -59,16 +58,20 @@ pub enum MusicError {
     Join(#[from] tokio::task::JoinError),
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default)]
 pub struct Music;
 
-#[async_trait::async_trait]
-#[typetag::serde]
-impl Downloader for Music {
+impl HandlerMeta for Music {
+    const NAME: &'static str = "Music";
+
     fn description(&self) -> &'static str {
         "Download songs from Spotify, Deezer, Tidal, and various other music providers. Depends on \
          external services so may be randomly unavailable."
     }
+}
+
+impl Downloader for Music {
+    type Error = DownloaderError;
 
     async fn can_download(&self, request: &DownloadRequest) -> bool {
         Self::supports(request.url.url())

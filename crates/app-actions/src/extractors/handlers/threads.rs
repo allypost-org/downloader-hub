@@ -1,28 +1,57 @@
 use std::sync::LazyLock;
 
 use app_helpers::tree_yielder::TreeYielder;
-use app_requests::Client;
+use app_requests::{Client, ClientError, reqwest};
 use http::{HeaderName, HeaderValue};
 use regex::Regex;
 use scraper::{Html, Selector};
-use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use tracing::trace;
 use url::Url;
 
 use crate::{
     ActionCtx,
-    extractors::{ExtractInfoRequest, ExtractedInfo, Extractor, ExtractorError, ThreadsError},
+    extractors::{ExtractInfoRequest, ExtractedInfo, Extractor},
+    handler::{HandlerError, HandlerMeta},
 };
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone)]
 pub struct Threads;
 
-#[async_trait::async_trait]
-#[typetag::serde]
-impl Extractor for Threads {
+#[derive(Debug, Error)]
+pub enum ThreadsError {
+    #[error(transparent)]
+    Client(#[from] ClientError),
+    #[error("Failed to send request: {0:?}")]
+    Send(#[source] reqwest::Error),
+    #[error("Got error for status: {0:?}")]
+    Status(#[source] reqwest::Error),
+    #[error("Failed to get text from response: {0:?}")]
+    Body(#[source] reqwest::Error),
+    #[error("Failed to find script with type application/json and containing mp4")]
+    NoPageData,
+    #[error("Failed to deserialize page data: {0:?}")]
+    DeserializePageData(#[source] serde_json::Error),
+    #[error("Failed to find media object inside page data")]
+    NoMediaObject,
+    #[error("Failed to deserialize media object: {0:?}")]
+    DeserializeMedia(#[source] serde_json::Error),
+    #[error("No media urls found in media object")]
+    NoMediaUrls,
+}
+
+impl HandlerError for ThreadsError {}
+
+impl HandlerMeta for Threads {
+    const NAME: &'static str = "Threads";
+
     fn description(&self) -> &'static str {
         "Gets media from Threads posts"
     }
+}
+
+impl Extractor for Threads {
+    type Error = ThreadsError;
 
     async fn can_handle(&self, request: &ExtractInfoRequest) -> bool {
         static POST_REGEX: LazyLock<Regex> = LazyLock::new(|| {
@@ -41,7 +70,7 @@ impl Extractor for Threads {
         &self,
         _ctx: &ActionCtx,
         request: &ExtractInfoRequest,
-    ) -> Result<ExtractedInfo, ExtractorError> {
+    ) -> Result<ExtractedInfo, Self::Error> {
         let url = {
             let mut url = request.url.clone();
             url.query_pairs_mut().clear();

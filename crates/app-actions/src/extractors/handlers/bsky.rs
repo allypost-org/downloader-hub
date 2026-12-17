@@ -1,27 +1,51 @@
 use std::sync::LazyLock;
 
-use app_requests::{Client, UrlWithMeta};
+use app_requests::{Client, ClientError, UrlWithMeta, reqwest};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use tracing::{debug, trace};
 use url::Url;
 
-use super::{ExtractInfoRequest, ExtractedInfo, Extractor, ExtractorError, twitter::Twitter};
+use super::twitter::Twitter;
 use crate::{
     ActionCtx,
     downloaders::handlers::{generic::Generic, yt_dlp::YtDlp},
-    extractors::{BskyError, ExtractedUrlInfo},
+    extractors::{ExtractInfoRequest, ExtractedInfo, ExtractedUrlInfo, Extractor},
+    handler::{HandlerError, HandlerMeta},
 };
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone)]
 pub struct Bsky;
 
-#[async_trait::async_trait]
-#[typetag::serde]
-impl Extractor for Bsky {
+#[derive(Debug, Error)]
+pub enum BskyError {
+    #[error("Invalid bsky post url")]
+    InvalidPostUrl,
+    #[error("Invalid bsky post url. No post id")]
+    NoPostId,
+    #[error("Invalid bsky post url. No username")]
+    NoUsername,
+    #[error(transparent)]
+    Client(#[from] ClientError),
+    #[error("Failed to get bsky media urls for post url. Error: {0}")]
+    Request(#[source] reqwest::Error),
+    #[error("Failed to parse bsky media urls for post url. Error: {0}")]
+    Parse(#[source] reqwest::Error),
+}
+
+impl HandlerError for BskyError {}
+
+impl HandlerMeta for Bsky {
+    const NAME: &'static str = "Bsky";
+
     fn description(&self) -> &'static str {
         "Downloads images and videos from BlueSky and screenshots the post itself."
     }
+}
+
+impl Extractor for Bsky {
+    type Error = BskyError;
 
     async fn can_handle(&self, request: &ExtractInfoRequest) -> bool {
         Self::is_post_url(&request.url)
@@ -31,7 +55,7 @@ impl Extractor for Bsky {
         &self,
         ctx: &ActionCtx,
         request: &ExtractInfoRequest,
-    ) -> Result<ExtractedInfo, ExtractorError> {
+    ) -> Result<ExtractedInfo, Self::Error> {
         let mut urls = Self::media_urls(&request.url).await?;
 
         urls.push(Twitter.screenshot_tweet_url_info(ctx, &request.url));

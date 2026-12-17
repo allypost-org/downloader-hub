@@ -1,32 +1,39 @@
 use std::process::Stdio;
 
 use app_helpers::fs::{file_type, trash::move_to_trash};
-use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tracing::{debug, warn};
 
 use crate::{
     ActionCtx,
     fixers::{
-        FixRequest, FixResult, Fixer, FixerError, FixerReturn,
-        common::{FixFailure, command::CmdError, crop_filter::CropFilter},
+        FixRequest, FixResult, Fixer,
+        common::{
+            command::CmdError,
+            crop_filter::{CropError, CropFilter},
+        },
     },
+    handler::HandlerMeta,
 };
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone)]
 pub struct CropImage;
 
-#[async_trait::async_trait]
-#[typetag::serde]
-impl Fixer for CropImage {
-    async fn can_run(&self, ctx: &ActionCtx) -> bool {
-        ctx.dependency_paths.imagemagick_path().is_some()
-    }
+impl HandlerMeta for CropImage {
+    const NAME: &'static str = "CropImage";
 
     fn description(&self) -> &'static str {
         "Crops dead space around the image. Any solid color surrounding the image will be cropped \
          quite aggressively."
     }
+
+    async fn can_run(&self, ctx: &ActionCtx) -> bool {
+        ctx.dependency_paths.imagemagick_path().is_some()
+    }
+}
+
+impl Fixer for CropImage {
+    type Error = CropError;
 
     async fn can_run_for(&self, _ctx: &ActionCtx, request: &FixRequest) -> bool {
         let path = request.file_path.clone();
@@ -37,7 +44,7 @@ impl Fixer for CropImage {
             .is_some_and(|x| x.type_() == file_type::mime::IMAGE)
     }
 
-    async fn run(&self, ctx: &ActionCtx, request: &FixRequest) -> FixerReturn {
+    async fn run(&self, ctx: &ActionCtx, request: &FixRequest) -> Result<FixResult, Self::Error> {
         debug!(path = ?request.file_path, "Auto cropping image");
 
         let input_file_path = &request.file_path;
@@ -77,11 +84,11 @@ impl Fixer for CropImage {
         let output = cmd
             .output()
             .await
-            .map_err(|e| FixerError::CommandError(CmdError::Run(e)))?;
+            .map_err(|e| CropError::CommandError(CmdError::Run(e)))?;
 
         if !output.status.success() {
             debug!(status = ?output.status, "Failed to crop image");
-            return Err(FixerError::CommandError(CmdError::Imagemagick(
+            return Err(CropError::CommandError(CmdError::Imagemagick(
                 String::from_utf8_lossy(&output.stderr).into_owned(),
             )));
         }
@@ -91,8 +98,8 @@ impl Fixer for CropImage {
                 path = ?output_file_path,
                 "Imagemagick did not create the output file",
             );
-            return Err(FixerError::FailedFix(FixFailure::CropImage(
-                CmdError::ImagemagickNoOutput(output_file_path),
+            return Err(CropError::CommandError(CmdError::ImagemagickNoOutput(
+                output_file_path,
             )));
         }
 

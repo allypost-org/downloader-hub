@@ -4,23 +4,38 @@ use app_helpers::fs::{
     file_name::file_name_with_suffix,
     file_type::{infer_file_type, mime},
 };
-use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use tracing::trace;
 
 use crate::{
     ActionCtx,
-    actions::{Action, ActionError, ActionRequest, ActionResult, CompactMediaError},
+    actions::{Action, ActionRequest, ActionResult},
+    handler::{HandlerError, HandlerMeta},
 };
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone)]
 pub struct CompactMedia;
 
-#[async_trait::async_trait]
-#[typetag::serde]
-impl Action for CompactMedia {
+#[derive(Debug, Error)]
+pub enum CompactMediaError {
+    #[error("Failed to run ffmpeg: {0:?}")]
+    RunFfmpeg(#[source] std::io::Error),
+    #[error("ffmpeg exited with error code {0:?}")]
+    FfmpegFailed(std::process::Output),
+}
+
+impl HandlerError for CompactMediaError {}
+
+impl HandlerMeta for CompactMedia {
+    const NAME: &'static str = "CompactMedia";
+
     fn description(&self) -> &'static str {
         "Compact audio/video files by reducing resolution and/or bitrates."
     }
+}
+
+impl Action for CompactMedia {
+    type Error = CompactMediaError;
 
     async fn can_run_for(&self, req: &ActionRequest) -> bool {
         let file_mime = {
@@ -40,7 +55,7 @@ impl Action for CompactMedia {
         &self,
         _ctx: &ActionCtx,
         request: &ActionRequest,
-    ) -> Result<ActionResult, ActionError> {
+    ) -> Result<ActionResult, CompactMediaError> {
         trace!("Running compact video action");
         let output_file_path = request
             .output_dir
@@ -71,7 +86,7 @@ impl Action for CompactMedia {
         trace!("Command output: {output:?}");
 
         if !output.status.success() {
-            return Err(CompactMediaError::FfmpegFailed(output).into());
+            return Err(CompactMediaError::FfmpegFailed(output));
         }
 
         Ok(ActionResult::path(request, output_file_path))

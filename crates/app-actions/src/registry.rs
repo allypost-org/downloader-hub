@@ -1,22 +1,29 @@
-use std::{collections::HashSet, path::Path, sync::Arc};
+use std::{
+    collections::HashSet,
+    path::Path,
+    sync::{Arc, LazyLock},
+};
 
-use app_config::{AsEntryId, EntryId};
+use app_config::EntryId;
 use futures::{StreamExt, stream::FuturesUnordered};
 use tracing::{Instrument, trace};
 
 use crate::{
     ActionCtx,
-    actions::handlers::{ALL_ACTIONS, ActionEntry},
-    downloaders::{DownloaderEntry, DownloaderReturn, handlers::ALL_DOWNLOADERS},
+    actions::{self, ActionEntry, DynAction},
+    downloaders::{self, DownloaderEntry, DownloaderReturn, DynDownloader},
     extractors::{
-        ExtractInfoRequest, ExtractedInfo, ExtractorError,
-        handlers::{ALL_EXTRACTORS, ExtractorEntry},
+        self, DynExtractor, ExtractInfoRequest, ExtractedInfo, ExtractorEntry, ExtractorError,
     },
-    fixers::{
-        FixRequest,
-        handlers::{ALL_FIXERS, FixerInstance},
-    },
+    fixers::{self, DynFixer, FixRequest, FixResult, FixerEntry, FixerError},
+    handler::HandlerCategory,
 };
+
+static ACTIONS: LazyLock<Vec<Arc<dyn DynAction>>> = LazyLock::new(actions::handlers::all);
+static DOWNLOADERS: LazyLock<Vec<Arc<dyn DynDownloader>>> =
+    LazyLock::new(downloaders::handlers::all);
+static EXTRACTORS: LazyLock<Vec<Arc<dyn DynExtractor>>> = LazyLock::new(extractors::handlers::all);
+static FIXERS: LazyLock<Vec<Arc<dyn DynFixer>>> = LazyLock::new(fixers::handlers::all);
 
 #[derive(Debug, Clone)]
 pub struct Actions {
@@ -39,76 +46,66 @@ impl Actions {
     }
 
     #[must_use]
-    pub fn is_enabled(&self, id: impl AsEntryId) -> bool {
-        !self.disabled.contains(&id.entry_id())
+    pub fn is_enabled(&self, id: &EntryId) -> bool {
+        !self.disabled.contains(id)
     }
 
     pub fn all_actions(&self) -> impl Iterator<Item = &ActionEntry> {
-        ALL_ACTIONS.iter()
+        ACTIONS.iter()
     }
 
     pub fn all_downloaders(&self) -> impl Iterator<Item = &DownloaderEntry> {
-        ALL_DOWNLOADERS.iter()
+        DOWNLOADERS.iter()
     }
 
-    pub fn all_fixers(&self) -> impl Iterator<Item = &FixerInstance> {
-        ALL_FIXERS.iter()
+    pub fn all_fixers(&self) -> impl Iterator<Item = &FixerEntry> {
+        FIXERS.iter()
     }
 
     pub fn all_extractors(&self) -> impl Iterator<Item = &ExtractorEntry> {
-        ALL_EXTRACTORS.iter()
+        EXTRACTORS.iter()
     }
 
     pub async fn enabled_actions(&self) -> Vec<ActionEntry> {
+        self.enabled(&ACTIONS).await
+    }
+
+    pub async fn enabled_downloaders(&self) -> Vec<DownloaderEntry> {
+        self.enabled(&DOWNLOADERS).await
+    }
+
+    pub async fn enabled_fixers(&self) -> Vec<FixerEntry> {
+        self.enabled(&FIXERS).await
+    }
+
+    pub async fn enabled_extractors(&self) -> Vec<ExtractorEntry> {
+        self.enabled(&EXTRACTORS).await
+    }
+
+    async fn enabled<H>(&self, entries: &[Arc<H>]) -> Vec<Arc<H>>
+    where
+        H: ?Sized + HandlerCategory,
+    {
         let mut enabled = Vec::new();
-        for action in ALL_ACTIONS.iter() {
-            if !self.is_enabled(action.as_ref()) {
-                trace!(?action, "Action is disabled");
+        for entry in entries {
+            if !self.is_enabled(&entry.entry_id()) {
+                trace!(?entry, "Handler is disabled");
                 continue;
             }
-            if action.can_run(&self.ctx).await {
-                enabled.push(action.clone());
+            if entry.can_run(&self.ctx).await {
+                enabled.push(entry.clone());
             }
         }
         enabled
-    }
-
-    #[must_use]
-    pub fn enabled_downloaders(&self) -> Vec<DownloaderEntry> {
-        ALL_DOWNLOADERS
-            .iter()
-            .filter(|x| self.is_enabled(x.as_ref()))
-            .cloned()
-            .collect()
-    }
-
-    pub async fn enabled_fixers(&self) -> Vec<FixerInstance> {
-        let mut enabled = Vec::new();
-        for fixer in ALL_FIXERS.iter() {
-            if !self.is_enabled(fixer.as_ref()) {
-                trace!(?fixer, "Fixer is disabled");
-                continue;
-            }
-            if fixer.can_run(&self.ctx).await {
-                enabled.push(fixer.clone());
-            }
-        }
-        enabled
-    }
-
-    pub fn enabled_extractors(&self) -> impl Iterator<Item = &ExtractorEntry> {
-        ALL_EXTRACTORS
-            .iter()
-            .filter(|x| self.is_enabled(x.as_ref()))
     }
 
     pub async fn first_available_extractor(
         &self,
         request: &ExtractInfoRequest,
     ) -> Option<ExtractorEntry> {
-        for extractor in ALL_EXTRACTORS.iter() {
-            if self.is_enabled(extractor.as_ref()) && extractor.can_handle(request).await {
-                return Some(extractor.clone());
+        for extractor in self.enabled_extractors().await {
+            if extractor.can_handle(request).await {
+                return Some(extractor);
             }
         }
         None
@@ -125,7 +122,7 @@ impl Actions {
 
         trace!(?extractor, "Found extractor");
 
-        crate::extractors::extract_info_with(&self.ctx, request, extractor.clone()).await
+        extractors::extract_info_with(&self.ctx, request, &extractor).await
     }
 
     pub async fn download_file<R>(&self, request: R, download_dir: &Path) -> Vec<DownloaderReturn>
@@ -143,9 +140,9 @@ impl Actions {
             let info = match self.extract_info(&request).await {
                 Ok(x) => x,
                 Err(e) => {
-                    return vec![Err(crate::downloaders::DownloaderError::FallibleFailed(
-                        format!("Failed to extract info from {request:?}: <u>{e}</u>"),
-                    ))];
+                    return vec![Err(downloaders::DownloaderError::FallibleFailed(format!(
+                        "Failed to extract info from {request:?}: <u>{e}</u>"
+                    )))];
                 }
             };
 
@@ -155,18 +152,19 @@ impl Actions {
 
             tracing::debug!(?download_requests, "Download requests");
 
-            let downloaders = self.enabled_downloaders();
-            let results = download_requests
-                .into_iter()
-                .map(|req| {
-                    let downloaders = downloaders.clone();
-                    async move {
-                        crate::downloaders::download_file_with(&self.ctx, &downloaders, &req).await
-                    }
-                })
-                .collect::<FuturesUnordered<_>>()
-                .collect::<Vec<_>>()
-                .await;
+            let downloaders = self.enabled_downloaders().await;
+            let results =
+                download_requests
+                    .into_iter()
+                    .map(|req| {
+                        let downloaders = downloaders.clone();
+                        async move {
+                            downloaders::download_file_with(&self.ctx, &downloaders, &req).await
+                        }
+                    })
+                    .collect::<FuturesUnordered<_>>()
+                    .collect::<Vec<_>>()
+                    .await;
 
             tracing::debug!(?results, "Download results");
             results
@@ -176,11 +174,11 @@ impl Actions {
     }
 
     #[tracing::instrument(name = "fix_file", skip_all, fields(request = ?request))]
-    pub async fn fix_file<R>(&self, request: R) -> crate::fixers::FixerReturn
+    pub async fn fix_file<R>(&self, request: R) -> Result<FixResult, FixerError>
     where
         R: Into<FixRequest> + Send + Sync + std::fmt::Debug,
     {
         let fixers = self.enabled_fixers().await;
-        crate::fixers::fix_file_with(&self.ctx, fixers, request.into()).await
+        fixers::fix_file_with(&self.ctx, fixers, request.into()).await
     }
 }

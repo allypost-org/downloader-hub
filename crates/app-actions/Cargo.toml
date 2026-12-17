@@ -34,7 +34,6 @@ tl = "0.7.8"
 tokio.workspace = true
 tokio-util = { version = "0.7.20", features = ["codec"] }
 tracing.workspace = true
-typetag = "0.2.23"
 unicode-segmentation = "1.13.3"
 url.workspace = true
 validator.workspace = true

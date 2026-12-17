@@ -11,16 +11,14 @@ pub mod tumblr;
 pub mod twitter;
 pub mod youtube;
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
-use super::{ExtractInfoRequest, ExtractedInfo, Extractor, ExtractorError};
+use super::ExtractorEntry;
 
-pub type ExtractorEntry = Arc<dyn Extractor + Sync + Send>;
-
-pub static ALL_EXTRACTORS: LazyLock<Vec<ExtractorEntry>> = LazyLock::new(all_extractors);
-
+/// Order matters: the first extractor whose `can_handle` matches wins, so
+/// `Fallthrough` must stay last.
 #[must_use]
-pub fn all_extractors() -> Vec<ExtractorEntry> {
+pub fn all() -> Vec<ExtractorEntry> {
     vec![
         Arc::new(threads::Threads),
         Arc::new(imgur::Imgur),

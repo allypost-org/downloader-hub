@@ -8,7 +8,10 @@ use url::Url;
 use super::{HandleResult, node_info::NodeInfo};
 use crate::{
     ActionCtx,
-    extractors::{ActivityPubError, ExtractedUrlInfo, handlers::twitter::Twitter},
+    extractors::{
+        ExtractedUrlInfo,
+        handlers::{activity_pub::error::ActivityPubError, twitter::Twitter},
+    },
 };
 
 #[derive(Debug)]

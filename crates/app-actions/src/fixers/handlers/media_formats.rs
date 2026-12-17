@@ -12,48 +12,97 @@ use app_helpers::{
 };
 use futures::future::BoxFuture;
 use image::ColorType;
-use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use tokio::{fs, process::Command};
 use tracing::{debug, error, trace};
 
 use crate::{
     ActionCtx,
-    fixers::{
-        Fixer, FixerReturn,
-        common::{
-            CopyFailed, FixRequest, FixResult, FixerError, MediaFormatsError, TranscodeError,
-            TransformFailed,
-        },
-    },
+    fixers::{FixRequest, FixResult, Fixer},
+    handler::{HandlerError, HandlerMeta},
 };
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone)]
 pub struct MediaFormats;
 
-#[async_trait::async_trait]
-#[typetag::serde]
-impl Fixer for MediaFormats {
+#[derive(Debug, Error)]
+pub enum MediaFormatsError {
+    #[error(transparent)]
+    FfProbeError(#[from] ffprobe::FfProbeError),
+    #[error("Failed to get media stream of {0:?}")]
+    NoMediaStream(PathBuf),
+    #[error("Failed to get codec of {0:?}")]
+    CodecName(PathBuf),
+    #[error(transparent)]
+    CodecFix(#[from] TranscodeError),
+    #[error("File has an unknown codec ({0:?}), please report this issue to the developers.")]
+    UnknownCodec(String),
+}
+
+impl HandlerError for MediaFormatsError {}
+
+#[derive(Debug, Error)]
+pub enum TranscodeError {
+    #[error(transparent)]
+    Image(#[from] image::ImageError),
+    #[error("Failed to create temporary directory: {0:?}")]
+    TempDir(#[source] std::io::Error),
+    #[error("Failed to get file name of {0:?}")]
+    NoFileName(PathBuf),
+    #[error("Failed to get file name with suffix extension of {0:?}")]
+    NoSuffixFileName(PathBuf),
+    #[error(transparent)]
+    Copy(CopyFailed),
+    #[error(transparent)]
+    Transform(TransformFailed),
+    #[error("File has an unknown color type ({0:?}), please report this issue to the developers.")]
+    UnknownColorType(image::ColorType),
+}
+
+#[derive(Debug, Error)]
+#[error("Failed to copy {from:?} to {to:?}: {source:?}")]
+pub struct CopyFailed {
+    pub from: PathBuf,
+    pub to: PathBuf,
+    #[source]
+    pub source: std::io::Error,
+}
+
+#[derive(Debug, Error)]
+#[error("Failed transforming {from:?} into {to_extension}")]
+pub struct TransformFailed {
+    pub from: PathBuf,
+    pub to_extension: String,
+}
+
+impl HandlerMeta for MediaFormats {
+    const NAME: &'static str = "MediaFormats";
+
     fn description(&self) -> &'static str {
         "Re-encode files to match more standard formats (eg. webm -> mp4)."
     }
+}
 
-    async fn run(&self, ctx: &ActionCtx, request: &FixRequest) -> FixerReturn {
+impl Fixer for MediaFormats {
+    type Error = MediaFormatsError;
+
+    async fn run(&self, ctx: &ActionCtx, request: &FixRequest) -> Result<FixResult, Self::Error> {
         let ctx = Arc::new(ctx.clone());
         convert_into_preferred_formats(ctx, request.clone()).await
     }
 }
 
-async fn convert_into_preferred_formats(ctx: Arc<ActionCtx>, request: FixRequest) -> FixerReturn {
+async fn convert_into_preferred_formats(
+    ctx: Arc<ActionCtx>,
+    request: FixRequest,
+) -> Result<FixResult, MediaFormatsError> {
     let file_path = request.file_path.clone();
     debug!("Checking if {file_path:?} has unwanted formats");
 
-    check_and_fix_file(&ctx, &file_path)
-        .await
-        .map(|p| {
-            debug!("File {file_path:?} done being converted");
-            FixResult::new(request, p)
-        })
-        .map_err(FixerError::failed_fix)
+    check_and_fix_file(&ctx, &file_path).await.map(|p| {
+        debug!("File {file_path:?} done being converted");
+        FixResult::new(request, p)
+    })
 }
 
 async fn check_and_fix_file(

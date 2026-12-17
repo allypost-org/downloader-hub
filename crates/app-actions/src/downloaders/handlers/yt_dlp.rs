@@ -15,24 +15,31 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tracing::{debug, trace};
 
-use super::{
-    DownloadRequest, DownloadResult, Downloader, DownloaderError, DownloaderReturn,
-    ExceededMaxFilesize, generic,
+use crate::{
+    ActionCtx,
+    downloaders::{
+        DownloadRequest, DownloadResult, Downloader, DownloaderError, DownloaderOptions,
+        DownloaderReturn, ExceededMaxFilesize, handlers::generic,
+    },
+    handler::HandlerMeta,
 };
-use crate::{ActionCtx, downloaders::DownloaderOptions};
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default)]
 pub struct YtDlp;
 
 const MAX_FORMAT_SELECTOR: &str =
     "bestvideo[height<=1080]+bestaudio/best[height<=1080]/bestvideo+bestaudio/best";
 
-#[async_trait::async_trait]
-#[typetag::serde]
-impl Downloader for YtDlp {
+impl HandlerMeta for YtDlp {
+    const NAME: &'static str = "YtDlp";
+
     fn description(&self) -> &'static str {
         "Downloads videos and images using yt-dlp. Supports a wide range of sites."
     }
+}
+
+impl Downloader for YtDlp {
+    type Error = DownloaderError;
 
     async fn can_download(&self, _request: &DownloadRequest) -> bool {
         true

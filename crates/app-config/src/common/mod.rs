@@ -12,7 +12,7 @@ pub use actions::{
 };
 pub use database::DatabaseConfig;
 pub use disabled_entries::DisabledEntriesConfig;
-pub use entry_id::{AsEntryId, EntryCategory, EntryId};
+pub use entry_id::{EntryCategory, EntryId};
 pub use logging::LogFormat;
 pub use peer_comms::{
     BindConfig, BlobConfig, DEFAULT_TOPIC_ID, DEFAULT_TOPIC_ID_VERSION, PeerCommsAdminApiConfig,

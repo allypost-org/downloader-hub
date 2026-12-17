@@ -6,20 +6,21 @@ Pipeline: `extractors` -> `downloaders` -> `fixers` -> `actions`.
 
 ## Adding a handler
 
-Each category (`extractors`, `downloaders`, `fixers`, `actions`) has a trait in `src/<category>/mod.rs` (`Downloader` lives in `src/downloaders/downloader.rs`) and a static `ALL_*` registry built by `all_*()` in `src/<category>/handlers/mod.rs`.
+Each category has an author-facing trait: `Action` (`src/actions/mod.rs`), `Fixer` (`src/fixers/mod.rs`), `Extractor` (`src/extractors/mod.rs`), `Downloader` (`src/downloaders/downloader.rs`). All four extend `HandlerMeta` (`src/handler.rs`). Use plain `async fn` in impls; no `#[async_trait]`.
 
-1. Write the handler in `src/<category>/handlers/<name>.rs`: a unit struct implementing the trait with `#[typetag::serde]`. The typetag name (the struct name) is the handler's `EntryId` name, which operators use with `--disable-action-entry <category>:<name>` (case-insensitive).
-2. Register it: `pub mod <name>;` plus one line in `all_*()` in the same `handlers/mod.rs`. Order matters for extractors, because the first one whose `can_handle` matches wins: keep `Fallthrough` last.
-3. Give its failures a typed error (no strings - see the root `AGENTS.md` and the `typed-errors` semguard rule):
-   - Action: define `<Name>Error` in `src/actions/common/action_failure.rs`, add an `ActionFailure` variant for it, and add `impl From<<Name>Error> for ActionError` in `action_error.rs`.
-   - Extractor: define `<Name>Error` in `src/extractors/common/extractor_failure.rs`, add an `ExtractorError` variant in `extractor_error.rs`, and re-export it from `extractors/common/mod.rs` and `extractors/mod.rs`.
-   - Fixer: define it in `src/fixers/common/fix_failure.rs`, add a `FixFailure` variant, and add an `IntoFixerReturn` impl in `fixers/common/fixer_return.rs`.
-   - Downloader: `DownloaderError` is serialized over the wire, so it carries text; keep a typed handler error (e.g. `MusicError` next to its handler) and convert at the trait boundary.
+1. Write `src/<category>/handlers/<name>.rs` with:
+   - a unit struct;
+   - its own `thiserror` enum, with `impl HandlerError for <Name>Error {}` (override `kind()` to mark failures `Soft`/`Internal`; the default is `UserFacing`). Use `Infallible` if it can't fail;
+   - `impl HandlerMeta`: `const NAME` (the `EntryId` name operators pass to `--disable-action-entry <category>:<name>`, case-insensitive - renaming it breaks configs), `description()`, and optionally `can_run(ctx)` for availability checks (dependency present, endpoint configured);
+   - `impl <Category>` with `type Error` and the work method.
+2. Register it: `pub mod <name>;` plus one line in `all()` in the same `handlers/mod.rs`. Order matters for extractors, because the first one whose `can_handle` matches wins: keep `Fallthrough` last.
+3. If the handler needs configuration, add a field to the relevant `app-config` struct and read it from `ActionCtx` (`src/ctx.rs`); nothing reads config globally.
 
-   The error types live in `common/` rather than next to the handler because the aggregate enum names them and handlers already depend on `common/`; defining them in `handlers/` is a module cycle (`structure/no-module-cycles`). Keep the `#[error(...)]` text user-readable: `ActionFailure`, `FixFailure` and `ExtractorError` messages reach end users.
-4. If the handler needs configuration, add a field to the relevant `app-config` struct and read it from `ActionCtx` (`src/ctx.rs`); nothing reads config globally.
+Nothing else needs touching. A blanket impl erases each handler into `Arc<dyn DynAction>` / `DynFixer` / `DynExtractor` / `DynDownloader` (never implement those by hand), and `Actions` (`src/registry.rs`) filters them by `--disable-action-entry` and `can_run`.
 
-Nothing else needs touching: `Actions` (`src/registry.rs`) iterates `ALL_*`, filtering by `--disable-action-entry` and the handler's `can_run`/`can_handle`.
+Errors: inside a handler they stay fully typed. At the erased boundary they become `ActionError::Handler` / `FixerError::Handler` / `ExtractorError::Handler`, all wrapping `HandlerFailure` (handler `EntryId`, `FailureKind`, boxed source; recover the concrete type with `downcast_ref`). This is the one deliberate `typed-errors` suppression. Keep `#[error(...)]` text user-readable: action, fixer and extractor messages reach end users. Downloaders are the exception: `DownloaderError` is the wire type (serialized between processes), so the erased downloader maps by `kind()` (`Soft` -> `FallibleFailed`), and a downloader whose `type Error = DownloaderError` passes its variant (e.g. `ExceedsMaxFilesize`) through unchanged.
+
+A preferred downloader (`ExtractedInfo::with_preferred_downloader`) is recorded by `NAME` and only used if that downloader is enabled.
 
 ## Layout
 
@@ -27,6 +28,7 @@ Nothing else needs touching: `Actions` (`src/registry.rs`) iterates `ALL_*`, fil
 - `src/downloaders/handlers/` - `yt_dlp`, `generic`, `music`.
 - `src/fixers/handlers/` - post-processing (file_name, file_extensions, media_formats, crop_image, crop_video_bars).
 - `src/actions/handlers/` - discrete user-triggerable actions (split_scenes, ocr_image, remove_background, compact_media, file_rename_to_id).
+- `src/handler.rs` - `HandlerMeta`, `HandlerError`/`FailureKind`/`HandlerFailure`, and the erased `HandlerInfo`/`HandlerCategory` views the registry is generic over.
 - `src/downloaders/downloader.rs` - the `Downloader` trait with `DownloadRequest`/`DownloadResult` (mutually referencing, so they share one module). `extractors` depends on `downloaders`, never the reverse: build requests with `ExtractedInfo::download_requests`.
 - `src/common/` - shared types (`TaskFallible`).
 - `src/ctx.rs` - `ActionCtx`: the config handlers read (endpoints, dependency paths, request settings, trash), built once by the bin and passed in.

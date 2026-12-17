@@ -1,16 +1,43 @@
 use std::{fmt::Display, path::PathBuf, process::Stdio};
 
+use app_helpers::ffprobe;
+use thiserror::Error;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::Command,
 };
 use tracing::{debug, trace};
 
-use super::{
-    command::{CmdError, FailedCommandStatus},
-    fix_failure::CropError,
-};
-use crate::ActionCtx;
+use super::command::{CmdError, FailedCommandStatus};
+use crate::{ActionCtx, handler::HandlerError};
+
+#[derive(Debug, Error)]
+pub enum CropError {
+    #[error(transparent)]
+    FfProbeError(#[from] ffprobe::FfProbeError),
+    #[error(transparent)]
+    CommandError(#[from] CmdError),
+    #[error("Failed to get width and height of media")]
+    NoDimensions(PathBuf),
+    #[error(
+        "Failed to get file {part} from {path:?}",
+        part = .0.part,
+        path = .0.path
+    )]
+    NoFilePart(MissingFilePart),
+    #[error("No filters found for {0:?}")]
+    NoFilters(PathBuf),
+    #[error("Failed to create temp dir")]
+    TempDirError(#[source] std::io::Error),
+}
+
+impl HandlerError for CropError {}
+
+#[derive(Debug)]
+pub struct MissingFilePart {
+    pub part: String,
+    pub path: PathBuf,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CropFilter {

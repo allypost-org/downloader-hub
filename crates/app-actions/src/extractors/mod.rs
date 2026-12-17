@@ -1,49 +1,82 @@
+use std::sync::Arc;
+
 use app_config::{EntryCategory, EntryId};
 pub use common::{
-    ActivityPubError, BskyError, ExtractorError, ImgurError, InstagramError, NoHandlerForSoftware,
-    ThreadsError, TiktokError, TumblrError, TwitterError,
+    ExtractorError,
     extract_info_request::ExtractInfoRequest,
     extracted_info::{ExtractedInfo, ExtractedUrlInfo},
 };
-pub use handlers::ALL_EXTRACTORS;
 use tracing::trace;
+
+use crate::{
+    ActionCtx,
+    handler::{HandlerCategory, HandlerError, HandlerFailure, HandlerInfo, HandlerMeta},
+};
 
 mod common;
 pub mod handlers;
 
+pub trait Extractor: HandlerMeta {
+    type Error: HandlerError;
+
+    fn can_handle(&self, request: &ExtractInfoRequest) -> impl Future<Output = bool> + Send;
+
+    fn extract_info(
+        &self,
+        ctx: &ActionCtx,
+        request: &ExtractInfoRequest,
+    ) -> impl Future<Output = Result<ExtractedInfo, Self::Error>> + Send;
+
+    #[must_use]
+    fn entry_id() -> EntryId
+    where
+        Self: Sized,
+    {
+        EntryId::new(EntryCategory::Extractor, Self::NAME)
+    }
+}
+
+/// Type-erased [`Extractor`], implemented for every extractor. Don't implement
+/// it by hand.
 #[async_trait::async_trait]
-#[typetag::serde(tag = "$extractor")]
-pub trait Extractor: std::fmt::Debug {
-    fn name(&self) -> &'static str {
-        self.typetag_name()
-    }
-
-    fn entry_id(&self) -> EntryId {
-        EntryId::new(EntryCategory::Extractor, self.name())
-    }
-
-    fn description(&self) -> &'static str;
-
+pub trait DynExtractor: HandlerInfo {
     async fn can_handle(&self, request: &ExtractInfoRequest) -> bool;
 
     async fn extract_info(
         &self,
-        ctx: &crate::ActionCtx,
+        ctx: &ActionCtx,
         request: &ExtractInfoRequest,
     ) -> Result<ExtractedInfo, ExtractorError>;
 }
 
-impl app_config::AsEntryId for dyn Extractor + Sync + Send {
-    fn entry_id(&self) -> EntryId {
-        EntryId::new(EntryCategory::Extractor, self.name())
+#[async_trait::async_trait]
+impl<T: Extractor> DynExtractor for T {
+    async fn can_handle(&self, request: &ExtractInfoRequest) -> bool {
+        Extractor::can_handle(self, request).await
+    }
+
+    async fn extract_info(
+        &self,
+        ctx: &ActionCtx,
+        request: &ExtractInfoRequest,
+    ) -> Result<ExtractedInfo, ExtractorError> {
+        Extractor::extract_info(self, ctx, request)
+            .await
+            .map_err(|e| HandlerFailure::new(T::entry_id(), e).into())
     }
 }
 
+impl HandlerCategory for dyn DynExtractor {
+    const CATEGORY: EntryCategory = EntryCategory::Extractor;
+}
+
+pub type ExtractorEntry = Arc<dyn DynExtractor>;
+
 #[tracing::instrument(skip_all, fields(extractor = %extractor.name()))]
 pub async fn extract_info_with(
-    ctx: &crate::ActionCtx,
+    ctx: &ActionCtx,
     request: &ExtractInfoRequest,
-    extractor: handlers::ExtractorEntry,
+    extractor: &ExtractorEntry,
 ) -> Result<ExtractedInfo, ExtractorError> {
     trace!("Extracting info");
 
@@ -52,7 +85,7 @@ pub async fn extract_info_with(
         .await?
         .with_meta(
             "extractor",
-            serde_json::to_value(extractor).expect("Failed to serialize extractor"),
+            serde_json::json!({ "$extractor": extractor.name() }),
         )
         .dedup_urls();
 

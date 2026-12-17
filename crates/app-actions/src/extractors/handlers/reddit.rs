@@ -1,9 +1,10 @@
-use serde::{Deserialize, Serialize};
+use std::convert::Infallible;
 
-use super::{ExtractInfoRequest, ExtractedInfo, Extractor, ExtractorError};
 use crate::{
     ActionCtx,
     downloaders::handlers::{generic::Generic, yt_dlp::YtDlp},
+    extractors::{ExtractInfoRequest, ExtractedInfo, Extractor},
+    handler::HandlerMeta,
 };
 
 #[must_use]
@@ -11,15 +12,19 @@ pub fn is_reddit_image_url(url: &str) -> bool {
     url.starts_with("https://i.redd.it/")
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone)]
 pub struct Reddit;
 
-#[async_trait::async_trait]
-#[typetag::serde]
-impl Extractor for Reddit {
+impl HandlerMeta for Reddit {
+    const NAME: &'static str = "Reddit";
+
     fn description(&self) -> &'static str {
         "Gets reddit media. Only works on media links (eg. https://i.redd.it/...)"
     }
+}
+
+impl Extractor for Reddit {
+    type Error = Infallible;
 
     async fn can_handle(&self, request: &ExtractInfoRequest) -> bool {
         Self::is_media_url(request.url.as_str())
@@ -29,7 +34,7 @@ impl Extractor for Reddit {
         &self,
         _ctx: &ActionCtx,
         request: &ExtractInfoRequest,
-    ) -> Result<ExtractedInfo, ExtractorError> {
+    ) -> Result<ExtractedInfo, Self::Error> {
         let url = {
             let mut x = request.url.clone();
             if x.query_pairs().all(|(k, _)| k != "s") {

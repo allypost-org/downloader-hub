@@ -1,8 +1,8 @@
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{collections::HashMap, path::Path};
 
 use app_requests::UrlWithMeta;
 use http::header::IntoHeaderName;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use url::Url;
 
 use super::extract_info_request::ExtractInfoRequest;
@@ -11,7 +11,7 @@ use crate::{
     downloaders::{DownloadRequest, Downloader, DownloaderOptions},
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ExtractedInfo {
     pub request: ExtractInfoRequest,
     pub urls: Vec<ExtractedUrlInfo>,
@@ -58,16 +58,11 @@ impl ExtractedInfo {
     }
 
     #[must_use]
-    pub fn with_preferred_downloader<D>(mut self, downloader: Option<D>) -> Self
-    where
-        D: Downloader + 'static,
-    {
-        let downloader = downloader.map(Arc::new);
+    pub fn with_preferred_downloader<D: Downloader>(mut self, downloader: Option<D>) -> Self {
+        let downloader = downloader.map(|_| D::NAME);
 
         for x in &mut self.urls {
-            x.preferred_downloader = downloader
-                .clone()
-                .map(|x| x as Arc<dyn Downloader + 'static>);
+            x.preferred_downloader = downloader;
         }
 
         self
@@ -113,12 +108,10 @@ impl ExtractedInfo {
     }
 }
 
-pub type PreferredDownloader = Arc<dyn Downloader>;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ExtractedUrlInfo {
     pub url: UrlWithMeta,
-    pub preferred_downloader: Option<PreferredDownloader>,
+    pub preferred_downloader: Option<&'static str>,
     pub downloader_options: DownloaderOptions,
     pub fallible: TaskFallible,
 }
@@ -137,16 +130,8 @@ impl ExtractedUrlInfo {
     }
 
     #[must_use]
-    pub fn with_preferred_downloader<D>(mut self, downloader: Option<D>) -> Self
-    where
-        D: Downloader + 'static,
-    {
-        if let Some(downloader) = downloader {
-            self.preferred_downloader = Some(Arc::new(downloader));
-        } else {
-            self.preferred_downloader = None;
-        }
-
+    pub fn with_preferred_downloader<D: Downloader>(mut self, downloader: Option<D>) -> Self {
+        self.preferred_downloader = downloader.map(|_| D::NAME);
         self
     }
 
@@ -191,7 +176,7 @@ impl ExtractedUrlInfo {
         DownloadRequest {
             url: self.url.clone(),
             download_dir: download_dir.to_path_buf(),
-            preferred_downloader: self.preferred_downloader.clone(),
+            preferred_downloader: self.preferred_downloader,
             downloader_options: self.downloader_options.clone(),
             fallible: self.fallible,
         }

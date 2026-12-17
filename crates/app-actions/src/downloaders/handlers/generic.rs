@@ -12,26 +12,30 @@ use tracing::{debug, info, trace};
 use unicode_segmentation::UnicodeSegmentation;
 use url::Url;
 
-use super::{
-    DownloadRequest, DownloadResult, Downloader, DownloaderError, DownloaderReturn,
-    ExceededMaxFilesize,
-};
 use crate::{
     ActionCtx,
-    downloaders::{DownloaderOptions, helpers::headers::content_disposition},
+    downloaders::{
+        DownloadRequest, DownloadResult, Downloader, DownloaderError, DownloaderOptions,
+        DownloaderReturn, ExceededMaxFilesize, helpers::headers::content_disposition,
+    },
+    handler::HandlerMeta,
 };
 
 pub const MAX_FILENAME_LENGTH: usize = 120;
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default)]
 pub struct Generic;
 
-#[async_trait::async_trait]
-#[typetag::serde]
-impl Downloader for Generic {
+impl HandlerMeta for Generic {
+    const NAME: &'static str = "Generic";
+
     fn description(&self) -> &'static str {
         "Just tries to download exactly what you give it. No fancy tricks."
     }
+}
+
+impl Downloader for Generic {
+    type Error = DownloaderError;
 
     async fn can_download(&self, req: &DownloadRequest) -> bool {
         matches!(req.url.url().scheme(), "http" | "https")

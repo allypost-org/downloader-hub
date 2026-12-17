@@ -1,27 +1,50 @@
 use std::sync::LazyLock;
 
-use app_requests::UrlWithMeta;
+use app_requests::{ClientError, UrlWithMeta, reqwest};
 use regex::Regex;
 use scraper::{Html, Selector};
-use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use url::Url;
 
-use super::{ExtractInfoRequest, ExtractedInfo, Extractor, ExtractorError, twitter::Twitter};
+use super::twitter::Twitter;
 use crate::{
     ActionCtx,
     downloaders::handlers::generic::Generic,
-    extractors::{ExtractedUrlInfo, TumblrError},
+    extractors::{ExtractInfoRequest, ExtractedInfo, ExtractedUrlInfo, Extractor},
+    handler::{HandlerError, HandlerMeta},
 };
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone)]
 pub struct Tumblr;
 
-#[async_trait::async_trait]
-#[typetag::serde]
-impl Extractor for Tumblr {
+#[derive(Debug, Error)]
+pub enum TumblrError {
+    #[error("Failed to create client: {0}")]
+    CreateClient(#[source] ClientError),
+    #[error("Failed to get tumblr post: {0}")]
+    Send(#[source] reqwest::Error),
+    #[error("Got non-200 status code from tumblr: {0}")]
+    Status(#[source] reqwest::Error),
+    #[error("Failed to get html from tumblr: {0}")]
+    Body(#[source] reqwest::Error),
+    #[error("Post media extraction crashed: {0}")]
+    ExtractTask(#[source] tokio::task::JoinError),
+    #[error("Failed to find post in html")]
+    NoPost,
+}
+
+impl HandlerError for TumblrError {}
+
+impl HandlerMeta for Tumblr {
+    const NAME: &'static str = "Tumblr";
+
     fn description(&self) -> &'static str {
         "Downloads images and videos from Tumblr and screenshots the post itself."
     }
+}
+
+impl Extractor for Tumblr {
+    type Error = TumblrError;
 
     async fn can_handle(&self, request: &ExtractInfoRequest) -> bool {
         Self::is_post_url(&request.url)
@@ -31,7 +54,7 @@ impl Extractor for Tumblr {
         &self,
         ctx: &ActionCtx,
         request: &ExtractInfoRequest,
-    ) -> Result<ExtractedInfo, ExtractorError> {
+    ) -> Result<ExtractedInfo, Self::Error> {
         let mut info = ExtractedInfo::from_url(
             request,
             Twitter.screenshot_tweet_url_info(ctx, &request.url),
@@ -61,7 +84,7 @@ impl Tumblr {
 }
 
 impl Tumblr {
-    pub async fn fetch_post_media(url: &Url) -> Result<Vec<ExtractedUrlInfo>, ExtractorError> {
+    pub async fn fetch_post_media(url: &Url) -> Result<Vec<ExtractedUrlInfo>, TumblrError> {
         let html = app_requests::Client::base()
             .map_err(TumblrError::CreateClient)?
             .get(url.clone())
@@ -79,7 +102,7 @@ impl Tumblr {
             .map_err(TumblrError::ExtractTask)?
     }
 
-    pub fn extract_post_media(html: &str) -> Result<Vec<ExtractedUrlInfo>, ExtractorError> {
+    pub fn extract_post_media(html: &str) -> Result<Vec<ExtractedUrlInfo>, TumblrError> {
         let html = Html::parse_document(html);
 
         let el_post = html

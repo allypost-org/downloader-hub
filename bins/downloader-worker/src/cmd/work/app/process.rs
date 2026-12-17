@@ -206,7 +206,7 @@ async fn download_and_fix(job: DownloadFixJob) {
 
                 debug!(?download_requests, "Download requests");
 
-                let downloaders = actions.enabled_downloaders();
+                let downloaders = actions.enabled_downloaders().await;
                 let download_results = download_requests
                     .into_iter()
                     .map(|x| {

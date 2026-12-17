@@ -4,7 +4,7 @@ use serde::Deserialize;
 use tracing::{debug, trace};
 use url::Url;
 
-use crate::extractors::ActivityPubError;
+use super::error::ActivityPubError;
 
 #[derive(Debug, Deserialize)]
 pub struct NodeInfo {

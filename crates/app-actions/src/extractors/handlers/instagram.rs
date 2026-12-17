@@ -1,28 +1,74 @@
 use std::{result::Result, sync::LazyLock, time::Duration};
 
-use app_requests::Client;
+use app_requests::{Client, ClientError, reqwest};
 use http::{StatusCode, header};
 use regex::Regex;
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use tracing::{debug, trace};
 use url::Url;
 
-use super::{ExtractInfoRequest, Extractor, ExtractorError};
 use crate::{
     ActionCtx,
-    extractors::{ExtractedInfo, InstagramError},
+    extractors::{ExtractInfoRequest, ExtractedInfo, Extractor},
+    handler::{HandlerError, HandlerMeta},
 };
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone)]
 pub struct Instagram;
 
-#[async_trait::async_trait]
-#[typetag::serde]
-impl Extractor for Instagram {
+#[derive(Debug, Error)]
+pub enum InstagramError {
+    #[error(
+        "Failed to get media urls from post after 3 attempts. Post is probably age restricted or \
+         we hit a rate limit."
+    )]
+    RetriesExhausted,
+    #[error("Failed to create client: {0:?}")]
+    CreateClient(#[source] ClientError),
+    #[error("Failed to send request: {0:?}")]
+    Send(#[source] reqwest::Error),
+    #[error(
+        "Instagram returned 403. This usually means that the request is being rate limited. Try \
+         again later."
+    )]
+    RateLimited,
+    #[error(
+        "Instagram returned redirect ({0:?}). This usually means that the post is not available \
+         (private, deleted, etc.)."
+    )]
+    Redirect(StatusCode),
+    #[error("Failed to get response: {0:?}")]
+    Status(StatusCode),
+    #[error("Failed to get response text: {0:?}")]
+    Body(#[source] reqwest::Error),
+    #[error("Instagram authed extraction crashed: {0:?}")]
+    AuthedExtractTask(#[source] tokio::task::JoinError),
+    #[error("Instagram extraction crashed: {0:?}")]
+    ExtractTask(#[source] tokio::task::JoinError),
+    #[error("Could not find canonical URL in the page")]
+    NoCanonicalUrl,
+    #[error("Canonical URL element doesn't have required attribute (`html`)")]
+    CanonicalUrlNoHref,
+    #[error("Could not match canonical URL `{0:?}` to a known Instagram URL")]
+    UnknownCanonicalUrl(String),
+    #[error("`post_id` variable missing from regex!!!")]
+    NoPostIdCapture,
+}
+
+impl HandlerError for InstagramError {}
+
+impl HandlerMeta for Instagram {
+    const NAME: &'static str = "Instagram";
+
     fn description(&self) -> &'static str {
         "Get images and videos from Instagram posts"
     }
+}
+
+impl Extractor for Instagram {
+    type Error = InstagramError;
 
     async fn can_handle(&self, request: &ExtractInfoRequest) -> bool {
         Self::is_post_url(&request.url)
@@ -32,7 +78,7 @@ impl Extractor for Instagram {
         &self,
         ctx: &ActionCtx,
         request: &ExtractInfoRequest,
-    ) -> Result<ExtractedInfo, ExtractorError> {
+    ) -> Result<ExtractedInfo, Self::Error> {
         let cookie = request
             .headers
             .get(header::COOKIE)
@@ -53,7 +99,7 @@ impl Extractor for Instagram {
             }
         }
 
-        Err(InstagramError::RetriesExhausted.into())
+        Err(InstagramError::RetriesExhausted)
     }
 }
 

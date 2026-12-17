@@ -2,21 +2,66 @@ use std::{collections::HashSet, fmt::Write};
 
 use app_helpers::fs::file_type::{infer_file_type, mime};
 use app_requests::{
-    Client,
-    reqwest::{Body, multipart},
+    Client, ClientError,
+    reqwest::{self, Body, multipart},
 };
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use tokio::fs::File;
 use tokio_util::codec::{BytesCodec, FramedRead};
 use tracing::trace;
 
 use crate::{
     ActionCtx,
-    actions::{Action, ActionError, ActionRequest, ActionResult, OcrImageError},
+    actions::{Action, ActionRequest, ActionResult},
+    handler::{HandlerError, HandlerMeta},
 };
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone)]
 pub struct OcrImage;
+
+#[derive(Debug, Error)]
+pub enum OcrImageError {
+    #[error("Failed to create client: {0:?}")]
+    CreateClient(#[source] ClientError),
+    #[error("OCR API URL not set")]
+    ApiUrlNotSet,
+    #[error("Failed to list OCR engines: {0:?}")]
+    ListEngines(#[source] reqwest::Error),
+    #[error("Failed to parse OCR engines: {0:?}")]
+    ParseEngines(#[source] reqwest::Error),
+    #[error(
+        "No OCR engine specified. Please specify one using the engine param (eg. <code>/act {0} \
+         engine=ocrs</code>). You can see the available engines using <code>/act {0} \
+         list-engines</code>."
+    )]
+    NoEngine(&'static str),
+    #[error("Failed to open file: {0:?}")]
+    OpenFile(#[source] std::io::Error),
+    #[error("Failed to set MIME type: {0:?}")]
+    MimeType(#[source] reqwest::Error),
+    #[error("Failed to run OCR: {0:?}")]
+    Run(#[source] reqwest::Error),
+    #[error("Failed to parse OCR response: {0:?}")]
+    ParseResponse(#[source] reqwest::Error),
+}
+
+impl HandlerError for OcrImageError {}
+
+#[derive(Debug, Deserialize)]
+struct OcrEndpoint {
+    available_handlers: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OcrResponse {
+    data: Vec<OcrResponseEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OcrResponseEntry {
+    text: String,
+}
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -26,9 +71,9 @@ pub struct OcrImageOptions {
     pub list_engines: bool,
 }
 
-#[async_trait::async_trait]
-#[typetag::serde]
-impl Action for OcrImage {
+impl HandlerMeta for OcrImage {
+    const NAME: &'static str = "OcrImage";
+
     fn description(&self) -> &'static str {
         "Run OCR on an image. Depends on external service so may be randomly down."
     }
@@ -36,6 +81,10 @@ impl Action for OcrImage {
     async fn can_run(&self, ctx: &ActionCtx) -> bool {
         ctx.endpoint.ocr_api_base_url.is_some()
     }
+}
+
+impl Action for OcrImage {
+    type Error = OcrImageError;
 
     async fn can_run_for(&self, req: &ActionRequest) -> bool {
         let file_mime = {
@@ -56,21 +105,7 @@ impl Action for OcrImage {
         &self,
         ctx: &ActionCtx,
         request: &ActionRequest,
-    ) -> Result<ActionResult, ActionError> {
-        #[derive(Debug, Deserialize)]
-        struct OcrEndpoint {
-            available_handlers: Vec<String>,
-        }
-
-        #[derive(Debug, Deserialize)]
-        struct OcrResponse {
-            data: Vec<OcrResponseEntry>,
-        }
-        #[derive(Debug, Deserialize)]
-        struct OcrResponseEntry {
-            text: String,
-        }
-
+    ) -> Result<ActionResult, OcrImageError> {
         let opts = request.options::<OcrImageOptions>().unwrap_or_default();
 
         trace!(?opts, "Running OCR action");
@@ -113,7 +148,7 @@ impl Action for OcrImage {
         let engine = match opts.engine {
             Some(engine) => engine,
             None => {
-                return Err(OcrImageError::NoEngine(self.name()).into());
+                return Err(OcrImageError::NoEngine(Self::NAME));
             }
         };
 
@@ -181,6 +216,6 @@ impl Action for OcrImage {
             .collect::<Vec<_>>()
             .join("\n");
 
-        return Ok(ActionResult::text(request, text));
+        Ok(ActionResult::text(request, text))
     }
 }

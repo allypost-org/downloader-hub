@@ -57,8 +57,8 @@ impl BootConfig for Config {
 
         if parsed.run.no_auto_crop {
             parsed.disabled_entries.entries.extend([
-                app_actions::fixers::handlers::crop_image::CropImage.entry_id(),
-                app_actions::fixers::handlers::crop_video_bars::CropVideoBars.entry_id(),
+                app_actions::fixers::handlers::crop_image::CropImage::entry_id(),
+                app_actions::fixers::handlers::crop_video_bars::CropVideoBars::entry_id(),
             ]);
         }
 

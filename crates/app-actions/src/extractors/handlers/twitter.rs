@@ -1,19 +1,20 @@
 use std::{string::ToString, sync::LazyLock};
 
-use app_requests::Client;
+use app_requests::{Client, ClientError, reqwest};
 use http::{HeaderMap, header};
 use jiff::ToSpan;
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
+use thiserror::Error;
 use tracing::{debug, trace};
 use url::Url;
 
-use super::{ExtractInfoRequest, ExtractedInfo, Extractor, ExtractorError};
 use crate::{
     ActionCtx,
     downloaders::handlers::generic::Generic,
-    extractors::{ExtractedUrlInfo, TwitterError},
+    extractors::{ExtractInfoRequest, ExtractedInfo, ExtractedUrlInfo, Extractor},
+    handler::{HandlerError, HandlerMeta},
 };
 
 pub static URL_MATCH: LazyLock<Regex> = LazyLock::new(|| {
@@ -36,15 +37,37 @@ static TWEET_INFO_ENDPOINT: &str =
 
 static GUEST_TOKEN_ENDPOINT: &str = "https://api.x.com/1.1/guest/activate.json";
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone)]
 pub struct Twitter;
 
-#[async_trait::async_trait]
-#[typetag::serde]
-impl Extractor for Twitter {
+#[derive(Debug, Error)]
+pub enum TwitterError {
+    #[error("Couldn't get username from URL match")]
+    NoUsername,
+    #[error("Couldn't get status id from URL match")]
+    NoStatusId,
+    #[error(transparent)]
+    Client(#[from] ClientError),
+    #[error("Failed to send request: {0:?}")]
+    Send(#[source] reqwest::Error),
+    #[error("Failed to parse response: {0:?}")]
+    Parse(#[source] reqwest::Error),
+    #[error("Failed to get tweet data from response: {0:?}")]
+    NoTweetData(String),
+}
+
+impl HandlerError for TwitterError {}
+
+impl HandlerMeta for Twitter {
+    const NAME: &'static str = "Twitter";
+
     fn description(&self) -> &'static str {
         "Downloads images and videos from Twitter posts"
     }
+}
+
+impl Extractor for Twitter {
+    type Error = TwitterError;
 
     async fn can_handle(&self, request: &ExtractInfoRequest) -> bool {
         Self::is_post_url(request.url.as_str())
@@ -54,7 +77,7 @@ impl Extractor for Twitter {
         &self,
         ctx: &ActionCtx,
         request: &ExtractInfoRequest,
-    ) -> Result<ExtractedInfo, ExtractorError> {
+    ) -> Result<ExtractedInfo, Self::Error> {
         debug!("Downloading tweet");
 
         let tweet_info = match get_tweet_info_from_url(request.url.as_str())? {

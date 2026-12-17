@@ -2,16 +2,12 @@ pub mod generic;
 pub mod music;
 pub mod yt_dlp;
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
-pub use super::{
-    DownloadRequest, DownloadResult, Downloader, DownloaderEntry, DownloaderError,
-    DownloaderReturn, ExceededMaxFilesize,
-};
+use super::DownloaderEntry;
 
-pub static ALL_DOWNLOADERS: LazyLock<Vec<DownloaderEntry>> = LazyLock::new(all_downloaders);
-
-fn all_downloaders() -> Vec<DownloaderEntry> {
+#[must_use]
+pub fn all() -> Vec<DownloaderEntry> {
     vec![
         Arc::new(yt_dlp::YtDlp),
         Arc::new(generic::Generic),

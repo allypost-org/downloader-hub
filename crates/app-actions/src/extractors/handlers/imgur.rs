@@ -1,21 +1,52 @@
 use std::string::ToString;
 
-use serde::{Deserialize, Serialize};
+use app_requests::{ClientError, reqwest};
+use serde::Deserialize;
+use thiserror::Error;
 use tracing::trace;
 use url::Url;
 
-use super::{ExtractInfoRequest, ExtractedInfo, Extractor, ExtractorError};
-use crate::{ActionCtx, extractors::ImgurError};
+use crate::{
+    ActionCtx,
+    extractors::{ExtractInfoRequest, ExtractedInfo, Extractor},
+    handler::{HandlerError, HandlerMeta},
+};
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone)]
 pub struct Imgur;
 
-#[async_trait::async_trait]
-#[typetag::serde]
-impl Extractor for Imgur {
+#[derive(Debug, Error)]
+pub enum ImgurError {
+    #[error(transparent)]
+    Client(#[from] ClientError),
+    #[error("Failed to send request to imgur: {0:?}")]
+    Send(#[source] reqwest::Error),
+    #[error("Failed to get text from imgur response: {0:?}")]
+    Body(#[source] reqwest::Error),
+    #[error("Failed to parse html from imgur: {0:?}")]
+    ParseHtml(#[source] tl::ParseError),
+    #[error("Failed to get script data")]
+    NoScriptData,
+    #[error("Failed to get script data from imgur: {0:?}")]
+    ParseTask(#[source] tokio::task::JoinError),
+    #[error("Failed to deserialize script data from imgur: {0:?}")]
+    Deserialize(#[source] serde_json::Error),
+    #[error("{0}")]
+    MediaUrl(#[source] url::ParseError),
+}
+
+impl HandlerError for ImgurError {}
+
+impl HandlerMeta for Imgur {
+    const NAME: &'static str = "Imgur";
+
     fn description(&self) -> &'static str {
         "Gets images and other media from imgur posts"
     }
+}
+
+impl Extractor for Imgur {
+    type Error = ImgurError;
 
     async fn can_handle(&self, request: &ExtractInfoRequest) -> bool {
         Self::is_media_url(&request.url) || Self::is_post_url(&request.url)
@@ -25,7 +56,7 @@ impl Extractor for Imgur {
         &self,
         ctx: &ActionCtx,
         request: &ExtractInfoRequest,
-    ) -> Result<ExtractedInfo, ExtractorError> {
+    ) -> Result<ExtractedInfo, Self::Error> {
         let post_data = get_post_data(ctx, request).await?;
 
         let media = post_data

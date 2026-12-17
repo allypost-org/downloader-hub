@@ -1,8 +1,7 @@
 pub use downloader::{
     DownloadRequest, DownloadResult, Downloader, DownloaderEntry, DownloaderError,
-    DownloaderOptions, DownloaderReturn, ExceededMaxFilesize,
+    DownloaderOptions, DownloaderReturn, DynDownloader, ExceededMaxFilesize,
 };
-pub use handlers::ALL_DOWNLOADERS;
 
 mod downloader;
 pub mod handlers;
@@ -27,7 +26,8 @@ async fn find_downloader(
     downloaders: &[DownloaderEntry],
     request: &DownloadRequest,
 ) -> Option<DownloaderEntry> {
-    if let Some(downloader) = &request.preferred_downloader
+    if let Some(name) = request.preferred_downloader
+        && let Some(downloader) = downloaders.iter().find(|x| x.name() == name)
         && downloader.can_download(request).await
     {
         return Some(downloader.clone());

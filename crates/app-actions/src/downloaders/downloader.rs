@@ -1,6 +1,6 @@
 use std::{
+    any::Any,
     collections::HashMap,
-    fmt::Debug,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -9,30 +9,59 @@ use app_config::{EntryCategory, EntryId};
 use app_requests::UrlWithMeta;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::common::fallible::TaskFallible;
+use crate::{
+    ActionCtx,
+    common::fallible::TaskFallible,
+    handler::{FailureKind, HandlerCategory, HandlerError, HandlerInfo, HandlerMeta},
+};
 
-#[async_trait::async_trait]
-#[typetag::serde(tag = "$downloader")]
-pub trait Downloader: Debug + Send + Sync {
-    fn name(&self) -> &'static str {
-        self.typetag_name()
+pub trait Downloader: HandlerMeta {
+    /// Return [`DownloaderError`] directly to pick the wire variant (eg.
+    /// `ExceedsMaxFilesize`); any other error is mapped by its
+    /// [`HandlerError::kind`].
+    type Error: HandlerError;
+
+    fn can_download(&self, request: &DownloadRequest) -> impl Future<Output = bool> + Send;
+
+    fn download(
+        &self,
+        ctx: &ActionCtx,
+        req: &DownloadRequest,
+    ) -> impl Future<Output = Result<DownloadResult, Self::Error>> + Send;
+
+    #[must_use]
+    fn entry_id() -> EntryId
+    where
+        Self: Sized,
+    {
+        EntryId::new(EntryCategory::Downloader, Self::NAME)
     }
-
-    fn entry_id(&self) -> EntryId {
-        EntryId::new(EntryCategory::Downloader, self.name())
-    }
-
-    fn description(&self) -> &'static str;
-
-    async fn can_download(&self, request: &DownloadRequest) -> bool;
-
-    async fn download(&self, ctx: &crate::ActionCtx, req: &DownloadRequest) -> DownloaderReturn;
 }
 
-impl app_config::AsEntryId for dyn Downloader {
-    fn entry_id(&self) -> EntryId {
-        EntryId::new(EntryCategory::Downloader, self.name())
+/// Type-erased [`Downloader`], implemented for every downloader. Don't
+/// implement it by hand.
+#[async_trait::async_trait]
+pub trait DynDownloader: HandlerInfo {
+    async fn can_download(&self, request: &DownloadRequest) -> bool;
+
+    async fn download(&self, ctx: &ActionCtx, req: &DownloadRequest) -> DownloaderReturn;
+}
+
+#[async_trait::async_trait]
+impl<T: Downloader> DynDownloader for T {
+    async fn can_download(&self, request: &DownloadRequest) -> bool {
+        Downloader::can_download(self, request).await
     }
+
+    async fn download(&self, ctx: &ActionCtx, req: &DownloadRequest) -> DownloaderReturn {
+        Downloader::download(self, ctx, req)
+            .await
+            .map_err(|e| DownloaderError::from_handler(&e))
+    }
+}
+
+impl HandlerCategory for dyn DynDownloader {
+    const CATEGORY: EntryCategory = EntryCategory::Downloader;
 }
 
 pub type DownloaderReturn = Result<DownloadResult, DownloaderError>;
@@ -56,7 +85,27 @@ pub enum DownloaderError {
     )]
     ExceedsMaxFilesize(ExceededMaxFilesize),
 }
+impl HandlerError for DownloaderError {
+    fn kind(&self) -> FailureKind {
+        match self {
+            Self::FallibleFailed(_) => FailureKind::Soft,
+            Self::Error(_) | Self::ExceedsMaxFilesize(_) => FailureKind::UserFacing,
+        }
+    }
+}
+
 impl DownloaderError {
+    fn from_handler<E: HandlerError>(error: &E) -> Self {
+        if let Some(e) = (error as &dyn Any).downcast_ref::<Self>() {
+            return e.clone();
+        }
+
+        match error.kind() {
+            FailureKind::Soft => Self::FallibleFailed(error.to_string()),
+            FailureKind::UserFacing | FailureKind::Internal => Self::Error(error.to_string()),
+        }
+    }
+
     #[must_use]
     pub fn original_message(self) -> String {
         match self {
@@ -79,15 +128,15 @@ impl DownloaderError {
     }
 }
 
-pub type DownloaderEntry = Arc<dyn Downloader>;
+pub type DownloaderEntry = Arc<dyn DynDownloader>;
 
 pub type DownloaderOptions = HashMap<String, serde_json::Value>;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct DownloadRequest {
     pub url: UrlWithMeta,
     pub download_dir: PathBuf,
-    pub preferred_downloader: Option<DownloaderEntry>,
+    pub preferred_downloader: Option<&'static str>,
     pub downloader_options: DownloaderOptions,
     pub fallible: TaskFallible,
 }
@@ -107,14 +156,12 @@ impl DownloadRequest {
     }
 
     #[must_use]
-    pub fn is_preferred_downloader(&self, name: &'static str) -> bool {
-        self.preferred_downloader
-            .as_ref()
-            .is_some_and(|x| Downloader::name(x.as_ref()) == name)
+    pub fn is_preferred_downloader(&self, name: &str) -> bool {
+        self.preferred_downloader == Some(name)
     }
 
     #[must_use]
-    pub fn has_preferred_downloader(&self) -> bool {
+    pub const fn has_preferred_downloader(&self) -> bool {
         self.preferred_downloader.is_some()
     }
 
@@ -130,8 +177,8 @@ impl DownloadRequest {
     }
 
     #[must_use]
-    pub fn with_preferred_downloader<D>(mut self, downloader: DownloaderEntry) -> Self {
-        self.preferred_downloader = Some(downloader);
+    pub const fn with_preferred_downloader<D: Downloader>(mut self) -> Self {
+        self.preferred_downloader = Some(D::NAME);
         self
     }
 
@@ -205,7 +252,7 @@ impl DownloadRequest {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct DownloadResult {
     pub request: DownloadRequest,
     pub path: PathBuf,

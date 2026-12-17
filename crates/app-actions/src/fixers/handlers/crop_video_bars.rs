@@ -9,32 +9,39 @@ use app_helpers::{
     ffprobe,
     fs::{temp_dir::TempDir, trash::move_to_trash},
 };
-use serde::{Deserialize, Serialize};
 use tokio::{fs, process::Command};
 use tracing::{debug, trace, warn};
 
 use crate::{
     ActionCtx,
     fixers::{
-        Fixer, FixerReturn, IntoFixerReturn,
+        Fixer,
         common::{
             FixRequest, FixResult,
             command::{CmdError, FailedCommand, FailedCommandStatus},
-            crop_filter::CropFilter,
-            fix_failure::{CropError, MissingFilePart},
+            crop_filter::{CropError, CropFilter, MissingFilePart},
         },
     },
+    handler::HandlerMeta,
 };
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone)]
 pub struct CropVideoBars;
 
-#[async_trait::async_trait]
-#[typetag::serde]
-impl Fixer for CropVideoBars {
+impl HandlerMeta for CropVideoBars {
+    const NAME: &'static str = "CropVideoBars";
+
+    fn description(&self) -> &'static str {
+        "Crops dead space around the video. Supports both black and white outlines."
+    }
+
     async fn can_run(&self, ctx: &ActionCtx) -> bool {
         ctx.dependency_paths.imagemagick_path().is_some()
     }
+}
+
+impl Fixer for CropVideoBars {
+    type Error = CropError;
 
     async fn can_run_for(&self, ctx: &ActionCtx, request: &FixRequest) -> bool {
         let Ok(media_info) =
@@ -53,15 +60,10 @@ impl Fixer for CropVideoBars {
             .any(|s| s.codec_type.as_ref().is_some_and(|x| x == "video"))
     }
 
-    fn description(&self) -> &'static str {
-        "Crops dead space around the video. Supports both black and white outlines."
-    }
-
-    async fn run(&self, ctx: &ActionCtx, request: &FixRequest) -> FixerReturn {
+    async fn run(&self, ctx: &ActionCtx, request: &FixRequest) -> Result<FixResult, Self::Error> {
         do_auto_crop_video(ctx, &request.file_path)
             .await
             .map(|x| FixResult::new(request.clone(), x))
-            .into_fixer_return()
     }
 }
 

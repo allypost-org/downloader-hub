@@ -1,28 +1,33 @@
 use std::sync::LazyLock;
 
+use error::{ActivityPubError, NoHandlerForSoftware};
 use node_info::{NodeInfo, fetch_node_info};
-use serde::{Deserialize, Serialize};
 use tracing::{debug, trace, warn};
 
-use super::{ExtractInfoRequest, ExtractedInfo, Extractor, ExtractorError};
 use crate::{
     ActionCtx,
-    extractors::{ActivityPubError, ExtractedUrlInfo, NoHandlerForSoftware},
+    extractors::{ExtractInfoRequest, ExtractedInfo, ExtractedUrlInfo, Extractor},
+    handler::HandlerMeta,
 };
 
+pub mod error;
 pub mod mastodon;
 pub mod misskey;
 pub mod node_info;
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone)]
 pub struct ActivityPub;
 
-#[async_trait::async_trait]
-#[typetag::serde]
-impl Extractor for ActivityPub {
+impl HandlerMeta for ActivityPub {
+    const NAME: &'static str = "ActivityPub";
+
     fn description(&self) -> &'static str {
         "Gets image and video URLS from many ActivityPub instances. Also screenshots the post."
     }
+}
+
+impl Extractor for ActivityPub {
+    type Error = ActivityPubError;
 
     async fn can_handle(&self, request: &ExtractInfoRequest) -> bool {
         let url = request.url.to_string();
@@ -39,14 +44,14 @@ impl Extractor for ActivityPub {
         &self,
         ctx: &ActionCtx,
         request: &ExtractInfoRequest,
-    ) -> Result<ExtractedInfo, ExtractorError> {
+    ) -> Result<ExtractedInfo, Self::Error> {
         let mut maybe_post_url = request.url.to_string();
         let mut seen_urls = vec![];
 
         'outer: while seen_urls.len() < 10 {
             debug!(url = ?maybe_post_url, "Handling URL");
             if seen_urls.contains(&maybe_post_url) {
-                return Err(ActivityPubError::UrlLoop(seen_urls.join(" -> ")).into());
+                return Err(ActivityPubError::UrlLoop(seen_urls.join(" -> ")));
             }
             seen_urls.push(maybe_post_url.clone());
 
@@ -83,17 +88,16 @@ impl Extractor for ActivityPub {
                 }
             }
 
-            return Err(
-                ActivityPubError::NoHandlerForSoftware(NoHandlerForSoftware {
+            return Err(ActivityPubError::NoHandlerForSoftware(
+                NoHandlerForSoftware {
                     url: maybe_post_url,
                     software: info.software.name,
                     version: info.software.version,
-                })
-                .into(),
-            );
+                },
+            ));
         }
 
-        Err(ActivityPubError::NoHandler(maybe_post_url).into())
+        Err(ActivityPubError::NoHandler(maybe_post_url))
     }
 }
 

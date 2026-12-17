@@ -1,4 +1,4 @@
-use std::{str::FromStr, sync::Arc};
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
@@ -74,42 +74,5 @@ impl FromStr for EntryId {
             .ok_or_else(|| InvalidEntryId::MissingSeparator(s.to_string()))?;
 
         Ok(Self::new(category.parse()?, name))
-    }
-}
-
-pub trait AsEntryId {
-    fn entry_id(&self) -> EntryId;
-}
-
-impl AsEntryId for EntryId {
-    fn entry_id(&self) -> EntryId {
-        self.clone()
-    }
-}
-
-impl<T> AsEntryId for &T
-where
-    T: AsEntryId + ?Sized,
-{
-    fn entry_id(&self) -> EntryId {
-        (**self).entry_id()
-    }
-}
-
-impl<T> AsEntryId for Arc<T>
-where
-    T: AsEntryId + ?Sized,
-{
-    fn entry_id(&self) -> EntryId {
-        (**self).entry_id()
-    }
-}
-
-impl<T> AsEntryId for Box<T>
-where
-    T: AsEntryId + ?Sized,
-{
-    fn entry_id(&self) -> EntryId {
-        (**self).entry_id()
     }
 }

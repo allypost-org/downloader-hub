@@ -4,15 +4,12 @@ pub mod file_extensions;
 pub mod file_name;
 pub mod media_formats;
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
-use crate::fixers::Fixer;
+use super::FixerEntry;
 
-pub type FixerInstance = Arc<dyn Fixer + Send + Sync>;
-
-pub static ALL_FIXERS: LazyLock<Vec<FixerInstance>> = LazyLock::new(all_fixers);
-
-fn all_fixers() -> Vec<FixerInstance> {
+#[must_use]
+pub fn all() -> Vec<FixerEntry> {
     vec![
         Arc::new(file_extensions::FileExtension),
         Arc::new(file_name::FileName),
