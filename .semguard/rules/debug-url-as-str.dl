@@ -1,0 +1,40 @@
+% Url fields print as their text: `#[debug("{:?}", url.as_str())]`, not the
+% full Url struct.
+%
+% Put the attribute on the field (`#[debug(skip)]` also does), on the type or
+% the variant (a Url newtype takes it directly), or say why with
+% `semguard: -debug-url-as-str`.
+debug_trait("Debug").
+debug_trait("std::fmt::Debug").
+debug_trait("core::fmt::Debug").
+debug_trait("derive_more::Debug").
+
+derives_debug(S) :-
+    rust:derive(S, D),
+    debug_trait(D).
+
+% What a derived Debug prints field by field: a struct, or a variant of an enum.
+debug_printed(S) :-
+    symbol(S, "struct", _),
+    derives_debug(S),
+    !rust:attribute(S, "debug").
+debug_printed(V) :-
+    symbol(V, "variant", _),
+    parent(V, E),
+    derives_debug(E),
+    !rust:attribute(E, "debug"),
+    !rust:attribute(V, "debug").
+
+% `Url`, `url::Url` or `reqwest::Url`, alone or inside another type
+% (`Option<Url>`), but not `ServerUrl` or `other::Url`.
+unfixed_url_field(S) :-
+    debug_printed(S),
+    rust:field(S, I, _, Ty),
+    matchesRegex(Ty, "(^|[^:A-Za-z0-9_])((url|reqwest)::)?Url([^A-Za-z0-9_]|$)"),
+    !rust:field_attribute(S, I, "debug").
+
+url_debug_field(File, Line) :-
+    unfixed_url_field(S),
+    defined_at(S, File, Line).
+
+url_debug_field(File, Line)

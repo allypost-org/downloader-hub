@@ -4,8 +4,10 @@ pub mod yams;
 use std::{path::PathBuf, sync::LazyLock};
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use tracing::warn;
 use url::Url;
+use zip::result::ZipError;
 
 use super::{DownloadRequest, Downloader, DownloaderReturn};
 use crate::{
@@ -13,15 +15,49 @@ use crate::{
     downloaders::{DownloadResult, DownloaderError},
 };
 
-static HANDLERS: LazyLock<Vec<DownloadHandler>> = LazyLock::new(|| {
+static HANDLERS: LazyLock<Vec<ProviderEntry>> = LazyLock::new(|| {
     vec![
-        DownloadHandler::new(yams::YamsProvider),
-        DownloadHandler::new(spotifydown::SpotifydownProvider),
+        ProviderEntry::new(yams::YamsProvider),
+        ProviderEntry::new(spotifydown::SpotifydownProvider),
     ]
     .into_iter()
-    .filter(DownloadHandler::enabled)
+    .filter(ProviderEntry::enabled)
     .collect()
 });
+
+#[derive(Debug, Error)]
+pub enum MusicError {
+    #[error("Timeout downloading song. Download provider may be down.")]
+    ProviderTimeout,
+    #[error("Failed to download song from provider: {0}")]
+    ProviderRequest(#[from] app_requests::reqwest::Error),
+    #[error("Failed to create HTTP client: {0}")]
+    Client(#[source] app_requests::ClientError),
+    #[error("Failed to download song from provider")]
+    ProviderFailed,
+    #[error(transparent)]
+    InvalidDownloadUrl(url::ParseError),
+    #[error("Invalid Spotify URL")]
+    InvalidSpotifyUrl,
+    #[error("Failed to get song download link: {0}")]
+    DownloadLink(String),
+    #[error("{0}")]
+    ProviderReported(String),
+    #[error("Could not find file in zip")]
+    NotInZip,
+    #[error("Could not determine quality to download")]
+    UnknownQuality,
+    #[error("Song download timed out")]
+    DownloadTimedOut,
+    #[error(transparent)]
+    Download(#[from] DownloaderError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Zip(#[from] ZipError),
+    #[error(transparent)]
+    Join(#[from] tokio::task::JoinError),
+}
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Music;
@@ -55,10 +91,11 @@ impl Downloader for Music {
                 }
                 Err(e) => {
                     warn!(?e, "Failed to download song");
-                    if let Some(error @ DownloaderError::ExceedsMaxFilesize { .. }) =
-                        e.downcast_ref::<DownloaderError>()
+                    if let MusicError::Download(
+                        error @ DownloaderError::ExceedsMaxFilesize { .. },
+                    ) = e
                     {
-                        return Err(error.clone());
+                        return Err(error);
                     }
                 }
             }
@@ -77,13 +114,13 @@ impl Music {
 }
 
 #[derive(Debug)]
-struct DownloadHandler {
-    provider: Box<dyn Handler>,
+struct ProviderEntry {
+    provider: Box<dyn SongProvider>,
 }
-impl DownloadHandler {
+impl ProviderEntry {
     fn new<T>(provider: T) -> Self
     where
-        T: Handler + 'static,
+        T: SongProvider + 'static,
     {
         Self {
             provider: Box::new(provider),
@@ -104,15 +141,18 @@ impl DownloadHandler {
         &self,
         ctx: &ActionCtx,
         request: &DownloadRequest,
-    ) -> Result<PathBuf, anyhow::Error> {
+    ) -> Result<PathBuf, MusicError> {
         self.provider.download(ctx, request).await
     }
 }
 
 #[async_trait::async_trait]
-trait Handler: std::fmt::Debug + Send + Sync {
-    async fn download(&self, ctx: &ActionCtx, request: &DownloadRequest)
-    -> anyhow::Result<PathBuf>;
+trait SongProvider: std::fmt::Debug + Send + Sync {
+    async fn download(
+        &self,
+        ctx: &ActionCtx,
+        request: &DownloadRequest,
+    ) -> Result<PathBuf, MusicError>;
 
     fn supports(&self, song_url: &Url) -> bool;
 

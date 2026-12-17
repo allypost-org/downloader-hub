@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { api, type MeResponse } from "@/lib/api";
+import { auth, type MeResponse } from "@/lib/api";
 
 interface AuthState {
   me: MeResponse | null;
@@ -18,7 +18,7 @@ export const useAuthStore = create<AuthState>((set) => ({
   fetchMe: async () => {
     set({ loading: true, error: null });
     try {
-      const me = await api.me();
+      const me = await auth.me();
       set({ me, loading: false });
       return me;
     } catch (e) {
@@ -28,13 +28,13 @@ export const useAuthStore = create<AuthState>((set) => ({
   },
   login: async (token) => {
     set({ loading: true, error: null });
-    const me = await api.login(token);
+    const me = await auth.login(token);
     set({ me, loading: false });
     return me;
   },
   logout: async () => {
     try {
-      await api.logout();
+      await auth.logout();
     } finally {
       set({ me: null });
     }

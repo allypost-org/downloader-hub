@@ -7,7 +7,7 @@ use app_database::entity::requests::file_reference::{
 use iroh_blobs::ticket::BlobTicket as IrohBlobTicket;
 use serde::{Deserialize, Serialize};
 
-#[derive(derive_more::Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FileReference {
     Url(FileUrl),

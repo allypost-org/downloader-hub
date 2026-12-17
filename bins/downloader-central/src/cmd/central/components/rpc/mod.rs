@@ -5,38 +5,57 @@ use std::{
 
 use app_database::{
     api::{
-        authed::AuthedInfoResponse,
-        requests::{RequestInfoResponse, RequestStatus},
+        authed::{AuthedInfoResponse, NotAuthorizedResponse},
+        requests::{
+            AckDeliveryResult, ClaimedDelivery, RequestInfoResponse, RequestStatus,
+            RequestsAddOptions,
+        },
     },
-    entity::{accounts::Platform, authed::AuthedForRole},
+    entity::{
+        accounts::Platform,
+        authed::{AuthedForRole, AuthedId},
+        requests::DeliveryAttemptId,
+    },
 };
 use app_peer_comms::{
     IrohAcceptError as AcceptError, IrohConnection as Connection,
     IrohProtocolHandler as ProtocolHandler,
-    irpc::WithChannels,
+    irpc::{WithChannels, channel::oneshot},
     irpc_iroh,
-    message::v1::central::{
-        ack_delivery_result::WorkRequestAckResult,
-        add_errors_result::{AddErrorsResult, AddErrorsResultStatus},
-        complete_account_refresh_result::CompleteAccountRefreshResult,
-        create_result::{CreateResult, CreateResultData},
-        fail_delivery_result::WorkRequestFailDeliveryResult,
-        fail_result::{FailResult, FailResultStatus},
-        finish_delivery_result::WorkRequestFinishDeliveryResult,
-        finish_result::FinishResult,
-        get_account_refresh_item_result::GetAccountRefreshItemResult,
-        get_work_item_result::GetWorkItemResult,
-        move_to_waiting_for_requester_result::{
-            MoveToWaitingForRequesterResult, MoveToWaitingForRequesterResultStatus,
+    message::v1::{
+        central::{
+            results::{
+                ack_delivery_result::{
+                    ClaimedDelivery as WireClaimedDelivery, WorkRequestAckResult,
+                },
+                add_errors_result::{AddErrorsResult, AddErrorsResultStatus},
+                complete_account_refresh_result::CompleteAccountRefreshResult,
+                create_result::{
+                    CreateResult, CreateResultBanned, CreateResultData, CreateResultRateLimited,
+                },
+                fail_delivery_result::WorkRequestFailDeliveryResult,
+                fail_result::{FailResult, FailResultStatus},
+                finish_delivery_result::WorkRequestFinishDeliveryResult,
+                finish_result::FinishResult,
+                get_account_refresh_item_result::GetAccountRefreshItemResult,
+                get_work_item_result::GetWorkItemResult,
+                move_to_waiting_for_requester_result::{
+                    MoveToWaitingForRequesterResult, MoveToWaitingForRequesterResultStatus,
+                },
+                release_delivery_result::WorkRequestReleaseDeliveryResult,
+                take_result::{FreeResult, FreeResultInfo},
+                update_status_message_result::{
+                    UpdateStatusMessageResult, UpdateStatusMessageResultStatus,
+                },
+            },
+            work_request::request::{WorkRequest, WorkRequestError},
+            work_request_snapshot::{WorkRequestSnapshot, WorkRequestSnapshotError},
+            work_request_watch_event::WorkRequestWatchEvent,
         },
-        release_delivery_result::WorkRequestReleaseDeliveryResult,
-        take_result::FreeResult,
-        update_status_message_result::{
-            UpdateStatusMessageResult, UpdateStatusMessageResultStatus,
+        common::{
+            RequestId,
+            file::{FileReference, FileReferenceError},
         },
-        work_request::request::WorkRequest,
-        work_request_snapshot::{WorkRequestSnapshot, WorkRequestSnapshotError},
-        work_request_watch_event::WorkRequestWatchEvent,
     },
     rpc::{
         AuthResult, AuthedInfo, CentralProtocol, CentralRequest,
@@ -47,7 +66,10 @@ use futures::StreamExt;
 use tokio::{sync::Semaphore, task::JoinHandle};
 use tracing::{debug, error, info, instrument, warn};
 
-use crate::cmd::central::components::{metrics, state::SharedCentralState};
+use crate::cmd::central::components::{
+    metrics,
+    state::{AdmitDecision, Banned, NewSession, RateLimited, SharedCentralState},
+};
 
 const INFLIGHT_LIMIT: usize = 64;
 /// Per-authed-id cap on concurrent request watches.
@@ -92,16 +114,6 @@ fn reclaim_per_authed_watch_state(authed_id: &Arc<str>, state: &Arc<PerAuthedWat
     }
 }
 
-mod distributor;
-mod restrictions;
-mod revocation;
-mod session;
-
-pub use distributor::WorkDistributor;
-pub use restrictions::{AdmitDecision, RestrictionsManager, run as run_restrictions_watcher};
-pub use revocation::run as run_revocation_watcher;
-pub use session::SessionRegistry;
-
 #[derive(Clone, Debug)]
 pub struct CentralRpcServer {
     state: SharedCentralState,
@@ -121,6 +133,11 @@ struct Authenticated {
     session_id: u64,
     authed_id: Arc<str>,
     role: AuthedForRole,
+}
+
+struct AuthSuccess {
+    session: Authenticated,
+    info: AuthedInfo,
 }
 
 struct RpcConnection<'a, State> {
@@ -149,21 +166,25 @@ impl<'a> RpcConnection<'a, AwaitingAuth> {
             return None;
         };
         let WithChannels { inner, tx, .. } = req;
-        let auth = self
+        let Some(auth) = self
             .server
             .handle_auth(inner.api_key, inner.capabilities, inner.version, self.conn)
-            .await;
-        let Some((state, info)) = auth else {
+            .await
+        else {
             let _ = tx.send(AuthResult::Unauthorized).await;
             self.conn.close(1u32.into(), b"unauthorized");
             return None;
         };
-        let _ = tx.send(AuthResult::Ok(info)).await;
-        info!(authed = ?state.authed_id, role = %state.role, "irpc connection authenticated");
+        let _ = tx.send(AuthResult::Ok(auth.info)).await;
+        info!(
+            authed = ?auth.session.authed_id,
+            role = %auth.session.role,
+            "irpc connection authenticated"
+        );
         Some(RpcConnection {
             server: self.server,
             conn: self.conn,
-            state,
+            state: auth.session,
         })
     }
 }
@@ -225,36 +246,35 @@ impl CentralRpcServer {
         capabilities: Capabilities,
         version: String,
         conn: &Connection,
-    ) -> Option<(Authenticated, AuthedInfo)> {
+    ) -> Option<AuthSuccess> {
         let db = self.state.db();
         match db.authed_get_info_by_token(api_key).await {
             Ok(AuthedInfoResponse::Authorized(info)) => {
                 let caps_json = serde_json::to_string(&capabilities).ok();
                 let role = info.for_role;
-                let id = self.state.sessions.register(
-                    info.id.clone(),
-                    conn.clone(),
-                    (&role).into(),
-                    caps_json,
-                    Some(version),
-                    info.expires_at,
-                );
-                metrics::auth_ok();
-                let session_info = AuthedInfo {
-                    id: info.id.clone(),
+                let session_id = self.state.sessions.register(NewSession {
+                    authed_id: info.id.clone(),
+                    conn: conn.clone(),
                     role: (&role).into(),
+                    capabilities: caps_json,
+                    version: Some(version),
                     expires_at: info.expires_at,
-                };
-                Some((
-                    Authenticated {
-                        session_id: id,
+                });
+                metrics::auth_ok();
+                Some(AuthSuccess {
+                    info: AuthedInfo {
+                        id: info.id.clone(),
+                        role: (&role).into(),
+                        expires_at: info.expires_at,
+                    },
+                    session: Authenticated {
+                        session_id,
                         authed_id: info.id,
                         role,
                     },
-                    session_info,
-                ))
+                })
             }
-            Ok(AuthedInfoResponse::NotAuthorized { error }) => {
+            Ok(AuthedInfoResponse::NotAuthorized(NotAuthorizedResponse { error })) => {
                 warn!(%error, "irpc auth rejected");
                 metrics::auth_unauthorized();
                 None
@@ -267,7 +287,7 @@ impl CentralRpcServer {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     async fn dispatch(&self, req: CentralRequest, session: Authenticated, conn: Connection) {
         let Authenticated {
             session_id,
@@ -326,17 +346,20 @@ impl CentralRpcServer {
                 let WithChannels { inner, tx, .. } = r;
                 let request_id = inner.request_id.clone();
                 if !is_worker {
-                    let _ = tx.send(FreeResult::Unauthorized { request_id }).await;
+                    let _ = tx
+                        .send(FreeResult::Unauthorized(FreeResultInfo { request_id }))
+                        .await;
                     return;
                 }
-                match db.requests_free(request_id.clone(), authed_id).await {
+                match db.requests_free(request_id.clone(), authed_id.into()).await {
                     Ok(db_result) => {
-                        let wire: FreeResult = (request_id, db_result).into();
-                        let _ = tx.send(wire).await;
+                        let _ = tx.send(FreeResult::from((request_id, db_result))).await;
                     }
                     Err(e) => {
                         error!(?e, "free work request failed");
-                        let _ = tx.send(FreeResult::BackendError { request_id }).await;
+                        let _ = tx
+                            .send(FreeResult::BackendError(FreeResultInfo { request_id }))
+                            .await;
                     }
                 }
             }
@@ -355,14 +378,15 @@ impl CentralRpcServer {
                 match db
                     .requests_update_status_message(
                         request_id.clone(),
-                        authed_id,
+                        authed_id.into(),
                         inner.message.as_ref(),
                     )
                     .await
                 {
                     Ok(db_result) => {
-                        let wire: UpdateStatusMessageResult = (request_id, db_result).into();
-                        let _ = tx.send(wire).await;
+                        let _ = tx
+                            .send(UpdateStatusMessageResult::from((request_id, db_result)))
+                            .await;
                     }
                     Err(e) => {
                         error!(?e, "update status message failed");
@@ -388,12 +412,13 @@ impl CentralRpcServer {
                     return;
                 }
                 match db
-                    .requests_add_errors(request_id.clone(), authed_id, inner.errors)
+                    .requests_add_errors(request_id.clone(), authed_id.into(), inner.errors)
                     .await
                 {
                     Ok(db_result) => {
-                        let wire: AddErrorsResult = (request_id, db_result).into();
-                        let _ = tx.send(wire).await;
+                        let _ = tx
+                            .send(AddErrorsResult::from((request_id, db_result)))
+                            .await;
                     }
                     Err(e) => {
                         error!(?e, "add errors failed");
@@ -426,14 +451,17 @@ impl CentralRpcServer {
                 match db
                     .requests_move_to_waiting_for_requester(
                         request_id.clone(),
-                        authed_id,
+                        authed_id.into(),
                         files_data,
                     )
                     .await
                 {
                     Ok(db_result) => {
-                        let wire: MoveToWaitingForRequesterResult = (request_id, db_result).into();
-                        let _ = tx.send(wire).await;
+                        let _ = tx
+                            .send(MoveToWaitingForRequesterResult::from((
+                                request_id, db_result,
+                            )))
+                            .await;
                     }
                     Err(e) => {
                         error!(?e, "move to waiting failed");
@@ -459,12 +487,11 @@ impl CentralRpcServer {
                     return;
                 }
                 match db
-                    .requests_fail(request_id.clone(), authed_id, inner.reason.as_ref())
+                    .requests_fail(request_id.clone(), authed_id.into(), inner.reason.as_ref())
                     .await
                 {
                     Ok(db_result) => {
-                        let wire: FailResult = (request_id, db_result).into();
-                        let _ = tx.send(wire).await;
+                        let _ = tx.send(FailResult::from((request_id, db_result))).await;
                     }
                     Err(e) => {
                         error!(?e, "fail work request failed");
@@ -486,24 +513,32 @@ impl CentralRpcServer {
                 if let Some(mgr) = self.state.restrictions.load_full() {
                     match mgr.check(inner.ordered_by.as_ref(), inner.ordered_in.as_ref()) {
                         AdmitDecision::Allow => {}
-                        AdmitDecision::Banned { reason } => {
-                            let _ = tx.send(CreateResult::Banned { reason }).await;
+                        AdmitDecision::Banned(Banned { reason }) => {
+                            let _ = tx
+                                .send(CreateResult::Banned(CreateResultBanned { reason }))
+                                .await;
                             return;
                         }
-                        AdmitDecision::RateLimited { retry_after } => {
-                            let _ = tx.send(CreateResult::RateLimited { retry_after }).await;
+                        AdmitDecision::RateLimited(RateLimited { retry_after }) => {
+                            let _ = tx
+                                .send(CreateResult::RateLimited(CreateResultRateLimited {
+                                    retry_after,
+                                }))
+                                .await;
                             return;
                         }
                     }
                 }
                 match db
                     .requests_add(
-                        authed_id,
+                        authed_id.into(),
                         inner.info,
-                        inner.metadata,
-                        inner.idempotency_key,
-                        inner.ordered_by,
-                        inner.ordered_in,
+                        RequestsAddOptions {
+                            metadata: inner.metadata,
+                            idempotency_key: inner.idempotency_key,
+                            ordered_by: inner.ordered_by,
+                            ordered_in: inner.ordered_in,
+                        },
                     )
                     .await
                 {
@@ -562,46 +597,7 @@ impl CentralRpcServer {
                         return;
                     }
                 };
-                match db.requests_get_available_account_refresh(platform).await {
-                    Ok(items) => {
-                        for item in items.iter() {
-                            let req_id = item.request_id.clone();
-                            match db.requests_take(req_id.clone(), authed_id.clone()).await {
-                                Ok(app_database::api::requests::TakeResult::Ok(box_req)) => {
-                                    match box_req.as_ref().try_into() {
-                                        Ok(wr) => {
-                                            let _ = tx
-                                                .send(GetAccountRefreshItemResult::Ok(Box::new(wr)))
-                                                .await;
-                                            return;
-                                        }
-                                        Err(e) => {
-                                            error!(
-                                                ?e,
-                                                ?req_id,
-                                                "account refresh convert failed; releasing"
-                                            );
-                                            let _ =
-                                                db.requests_free(req_id, authed_id.clone()).await;
-                                        }
-                                    }
-                                }
-                                Ok(_) => {}
-                                Err(e) => {
-                                    error!(?e, "account refresh take failed");
-                                    let _ =
-                                        tx.send(GetAccountRefreshItemResult::BackendError).await;
-                                    return;
-                                }
-                            }
-                        }
-                        let _ = tx.send(GetAccountRefreshItemResult::NoWork).await;
-                    }
-                    Err(e) => {
-                        error!(?e, "getAvailableAccountRefresh failed");
-                        let _ = tx.send(GetAccountRefreshItemResult::BackendError).await;
-                    }
-                }
+                get_account_refresh_item(&db, tx, authed_id, platform).await;
             }
             CentralRequest::CompleteAccountRefresh(r) => {
                 let WithChannels { inner, tx, .. } = r;
@@ -610,12 +606,11 @@ impl CentralRpcServer {
                     return;
                 }
                 match db
-                    .requests_complete_account_refresh(inner.request_id.clone(), authed_id)
+                    .requests_complete_account_refresh(inner.request_id.clone(), authed_id.into())
                     .await
                 {
                     Ok(db_result) => {
-                        let wire: CompleteAccountRefreshResult = db_result.into();
-                        let _ = tx.send(wire).await;
+                        let _ = tx.send(CompleteAccountRefreshResult::from(db_result)).await;
                     }
                     Err(e) => {
                         error!(?e, "completeAccountRefresh failed");
@@ -630,10 +625,9 @@ impl CentralRpcServer {
                     let _ = tx.send(FinishResult::Unauthorized).await;
                     return;
                 }
-                match db.requests_finish(request_id, authed_id).await {
+                match db.requests_finish(request_id, authed_id.into()).await {
                     Ok(db_result) => {
-                        let wire: FinishResult = db_result.into();
-                        let _ = tx.send(wire).await;
+                        let _ = tx.send(FinishResult::from(db_result)).await;
                     }
                     Err(e) => {
                         error!(?e, "complete work request failed");
@@ -646,10 +640,7 @@ impl CentralRpcServer {
                 if !is_bot {
                     warn!(role = %role, "non-bot requested WorkRequestGetMineInProgress; sending error frame");
                     let _ = tx
-                        .send(WorkRequestSnapshot {
-                            requests: Arc::from([]),
-                            error: Some(WorkRequestSnapshotError::Unauthorized),
-                        })
+                        .send(snapshot_error(WorkRequestSnapshotError::Unauthorized))
                         .await;
                     return;
                 }
@@ -674,115 +665,19 @@ impl CentralRpcServer {
                 let WithChannels { tx, .. } = r;
                 if !is_bot {
                     let _ = tx
-                        .send(WorkRequestSnapshot {
-                            requests: Arc::from([]),
-                            error: Some(WorkRequestSnapshotError::Unauthorized),
-                        })
+                        .send(snapshot_error(WorkRequestSnapshotError::Unauthorized))
                         .await;
                     return;
                 }
-                tokio::spawn(async move {
-                    match db.requests_get_mine_in_progress(authed_id).await {
-                        Ok(list) => {
-                            let requests = match list
-                                .iter()
-                                .map(std::convert::TryInto::<WorkRequest>::try_into)
-                                .collect::<Result<Vec<_>, _>>()
-                            {
-                                Ok(requests) => requests,
-                                Err(e) => {
-                                    error!(?e, "list mine in progress convert failed");
-                                    let _ = tx
-                                        .send(WorkRequestSnapshot {
-                                            requests: Arc::from([]),
-                                            error: Some(WorkRequestSnapshotError::BackendError),
-                                        })
-                                        .await;
-                                    return;
-                                }
-                            };
-                            let snapshot = WorkRequestSnapshot {
-                                requests: requests.into(),
-                                error: None,
-                            };
-                            let _ = tx.send(snapshot).await;
-                        }
-                        Err(e) => {
-                            error!(?e, "list mine in progress failed");
-                            let _ = tx
-                                .send(WorkRequestSnapshot {
-                                    requests: Arc::from([]),
-                                    error: Some(WorkRequestSnapshotError::BackendError),
-                                })
-                                .await;
-                        }
-                    }
-                });
+                tokio::spawn(list_mine_in_progress(db.clone(), tx, authed_id));
             }
             CentralRequest::WorkRequestAck(r) => {
                 let WithChannels { inner, tx, .. } = r;
-                let request_id = inner.request_id.clone();
                 if !is_bot {
                     let _ = tx.send(WorkRequestAckResult::Unauthorized).await;
                     return;
                 }
-                match db
-                    .requests_ack_delivery(request_id, authed_id.clone())
-                    .await
-                {
-                    Ok(app_database::api::requests::AckDeliveryResult::Claimed {
-                        delivery_attempt_id,
-                        files_data,
-                    }) => {
-                        match decode_files_data(files_data.as_deref()) {
-                            Ok(files) => {
-                                let _ = tx
-                                    .send(WorkRequestAckResult::Claimed {
-                                        delivery_attempt_id: delivery_attempt_id.into(),
-                                        files: files.into(),
-                                    })
-                                    .await;
-                            }
-                            Err(e) => {
-                                // Decoding failed after a claim: the lease is now
-                                // active but un-deliverable. Release that exact
-                                // attempt before reporting a backend error so we
-                                // do not strand a lease we cannot fulfill.
-                                error!(
-                                    ?e,
-                                    "decode files data after claim failed; releasing attempt"
-                                );
-                                let attempt: Arc<str> = delivery_attempt_id.into();
-                                let _ = db
-                                    .requests_release_delivery(
-                                        inner.request_id.clone(),
-                                        authed_id.clone(),
-                                        attempt,
-                                    )
-                                    .await;
-                                let _ = tx.send(WorkRequestAckResult::BackendError).await;
-                            }
-                        }
-                    }
-                    Ok(app_database::api::requests::AckDeliveryResult::NotWaitingForRequester) => {
-                        let _ = tx.send(WorkRequestAckResult::NotWaitingForRequester).await;
-                    }
-                    Ok(app_database::api::requests::AckDeliveryResult::AlreadyDelivering) => {
-                        let _ = tx.send(WorkRequestAckResult::AlreadyDelivering).await;
-                    }
-                    Ok(app_database::api::requests::AckDeliveryResult::RequestNotFound) => {
-                        let _ = tx.send(WorkRequestAckResult::NotFound).await;
-                    }
-                    Ok(
-                        app_database::api::requests::AckDeliveryResult::RequestNotSubmittedByYou,
-                    ) => {
-                        let _ = tx.send(WorkRequestAckResult::Unauthorized).await;
-                    }
-                    Err(e) => {
-                        error!(?e, "ack delivery failed");
-                        let _ = tx.send(WorkRequestAckResult::BackendError).await;
-                    }
-                }
+                ack_delivery(&db, tx, inner.request_id, authed_id).await;
             }
             CentralRequest::WorkRequestFinishDelivery(r) => {
                 let WithChannels { inner, tx, .. } = r;
@@ -794,8 +689,8 @@ impl CentralRpcServer {
                 match db
                     .requests_finish_delivery(
                         request_id,
-                        authed_id,
-                        inner.delivery_attempt_id.clone(),
+                        authed_id.into(),
+                        inner.delivery_attempt_id.into(),
                     )
                     .await
                 {
@@ -834,8 +729,8 @@ impl CentralRpcServer {
                 match db
                     .requests_fail_delivery(
                         request_id,
-                        authed_id,
-                        inner.delivery_attempt_id,
+                        authed_id.into(),
+                        inner.delivery_attempt_id.into(),
                         inner.reason.as_ref(),
                     )
                     .await
@@ -875,8 +770,8 @@ impl CentralRpcServer {
                 match db
                     .requests_release_delivery(
                         request_id,
-                        authed_id,
-                        inner.delivery_attempt_id.clone(),
+                        authed_id.into(),
+                        inner.delivery_attempt_id.into(),
                     )
                     .await
                 {
@@ -972,7 +867,7 @@ impl CentralRpcServer {
                                 .collect(),
                         )
                     }
-                    _ => SecretsResult::Unauthorized,
+                    AuthedForRole::Bot | AuthedForRole::Admin => SecretsResult::Unauthorized,
                 };
                 let _ = tx.send(result).await;
             }
@@ -1007,26 +902,12 @@ fn spawn_watch_mine_in_progress(
                     let Some(emission) = emission else { return; };
                     match emission {
                         Ok(list) => {
-                            let requests = match list
-                                .iter()
-                                .map(std::convert::TryInto::<WorkRequest>::try_into)
-                                .collect::<Result<Vec<_>, _>>()
-                            {
-                                Ok(requests) => requests,
+                            let snapshot = match snapshot_from_rows(&list) {
+                                Ok(snapshot) => snapshot,
                                 Err(e) => {
                                     error!(?e, "work request convert failed");
-                                    let _ = tx
-                                        .send(WorkRequestSnapshot {
-                                            requests: Arc::from([]),
-                                            error: Some(WorkRequestSnapshotError::BackendError),
-                                        })
-                                        .await;
-                                    return;
+                                    snapshot_error(WorkRequestSnapshotError::BackendError)
                                 }
-                            };
-                            let snapshot = WorkRequestSnapshot {
-                                requests: requests.into(),
-                                error: None,
                             };
                             if tx.send(snapshot).await.is_err() {
                                 return;
@@ -1040,6 +921,194 @@ fn spawn_watch_mine_in_progress(
     })
 }
 
+fn snapshot_error(error: WorkRequestSnapshotError) -> WorkRequestSnapshot {
+    WorkRequestSnapshot {
+        requests: Arc::from([]),
+        error: Some(error),
+    }
+}
+
+fn snapshot_from_rows(
+    list: &[RequestInfoResponse],
+) -> Result<WorkRequestSnapshot, WorkRequestError> {
+    let requests = list
+        .iter()
+        .map(std::convert::TryInto::<WorkRequest>::try_into)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(WorkRequestSnapshot {
+        requests: requests.into(),
+        error: None,
+    })
+}
+
+async fn list_mine_in_progress(
+    db: Arc<app_database::Database>,
+    tx: oneshot::Sender<WorkRequestSnapshot>,
+    authed_id: Arc<str>,
+) {
+    match db.requests_get_mine_in_progress(authed_id).await {
+        Ok(list) => {
+            let snapshot = match snapshot_from_rows(&list) {
+                Ok(snapshot) => snapshot,
+                Err(e) => {
+                    error!(?e, "list mine in progress convert failed");
+                    snapshot_error(WorkRequestSnapshotError::BackendError)
+                }
+            };
+            let _ = tx.send(snapshot).await;
+        }
+        Err(e) => {
+            error!(?e, "list mine in progress failed");
+            let _ = tx
+                .send(snapshot_error(WorkRequestSnapshotError::BackendError))
+                .await;
+        }
+    }
+}
+
+async fn get_account_refresh_item(
+    db: &app_database::Database,
+    tx: oneshot::Sender<GetAccountRefreshItemResult>,
+    authed_id: Arc<str>,
+    platform: Platform,
+) {
+    match db.requests_get_available_account_refresh(platform).await {
+        Ok(items) => {
+            for item in items.iter() {
+                match account_refresh_take(db, &authed_id, &item.request_id).await {
+                    AccountRefreshTake::Delivered(wr) => {
+                        let _ = tx.send(GetAccountRefreshItemResult::Ok(wr)).await;
+                        return;
+                    }
+                    AccountRefreshTake::Skipped => {}
+                    AccountRefreshTake::Fatal => {
+                        let _ = tx.send(GetAccountRefreshItemResult::BackendError).await;
+                        return;
+                    }
+                }
+            }
+            let _ = tx.send(GetAccountRefreshItemResult::NoWork).await;
+        }
+        Err(e) => {
+            error!(?e, "getAvailableAccountRefresh failed");
+            let _ = tx.send(GetAccountRefreshItemResult::BackendError).await;
+        }
+    }
+}
+
+enum AccountRefreshTake {
+    Delivered(Box<WorkRequest>),
+    Skipped,
+    Fatal,
+}
+
+/// Take one account-refresh row for the bot and convert it to the wire form.
+/// `Fatal` means the take failed and the caller must report a backend error
+/// and stop.
+async fn account_refresh_take(
+    db: &app_database::Database,
+    authed_id: &Arc<str>,
+    req_id: &RequestId,
+) -> AccountRefreshTake {
+    match db
+        .requests_take(req_id.clone(), authed_id.clone().into())
+        .await
+    {
+        Ok(app_database::api::requests::TakeResult::Ok(box_req)) => {
+            let Ok(wr) = box_req.as_ref().try_into() else {
+                error!(?req_id, "account refresh convert failed; releasing");
+                let _ = db
+                    .requests_free(req_id.clone(), authed_id.clone().into())
+                    .await;
+                return AccountRefreshTake::Skipped;
+            };
+            AccountRefreshTake::Delivered(Box::new(wr))
+        }
+        Ok(_) => AccountRefreshTake::Skipped,
+        Err(e) => {
+            error!(?e, "account refresh take failed");
+            AccountRefreshTake::Fatal
+        }
+    }
+}
+
+async fn ack_delivery(
+    db: &app_database::Database,
+    tx: oneshot::Sender<WorkRequestAckResult>,
+    request_id: RequestId,
+    authed_id: Arc<str>,
+) {
+    match db
+        .requests_ack_delivery(request_id.clone(), authed_id.clone().into())
+        .await
+    {
+        Ok(AckDeliveryResult::Claimed(ClaimedDelivery {
+            delivery_attempt_id,
+            files_data,
+        })) => {
+            ack_delivery_claimed(
+                db,
+                tx,
+                request_id,
+                authed_id,
+                delivery_attempt_id,
+                files_data,
+            )
+            .await;
+        }
+        Ok(AckDeliveryResult::NotWaitingForRequester) => {
+            let _ = tx.send(WorkRequestAckResult::NotWaitingForRequester).await;
+        }
+        Ok(AckDeliveryResult::AlreadyDelivering) => {
+            let _ = tx.send(WorkRequestAckResult::AlreadyDelivering).await;
+        }
+        Ok(AckDeliveryResult::RequestNotFound) => {
+            let _ = tx.send(WorkRequestAckResult::NotFound).await;
+        }
+        Ok(AckDeliveryResult::RequestNotSubmittedByYou) => {
+            let _ = tx.send(WorkRequestAckResult::Unauthorized).await;
+        }
+        Err(e) => {
+            error!(?e, "ack delivery failed");
+            let _ = tx.send(WorkRequestAckResult::BackendError).await;
+        }
+    }
+}
+
+async fn ack_delivery_claimed(
+    db: &app_database::Database,
+    tx: oneshot::Sender<WorkRequestAckResult>,
+    request_id: RequestId,
+    authed_id: Arc<str>,
+    delivery_attempt_id: String,
+    files_data: Option<String>,
+) {
+    let files = match decode_files_data(files_data.as_deref()) {
+        Ok(files) => files,
+        Err(e) => {
+            // Decoding failed after a claim: the lease is now active but
+            // un-deliverable. Release that exact attempt before reporting a
+            // backend error so we do not strand a lease we cannot fulfill.
+            error!(
+                ?e,
+                "decode files data after claim failed; releasing attempt"
+            );
+            let attempt = DeliveryAttemptId::from(delivery_attempt_id);
+            let _ = db
+                .requests_release_delivery(request_id, authed_id.into(), attempt)
+                .await;
+            let _ = tx.send(WorkRequestAckResult::BackendError).await;
+            return;
+        }
+    };
+    let _ = tx
+        .send(WorkRequestAckResult::Claimed(WireClaimedDelivery {
+            delivery_attempt_id: delivery_attempt_id.into(),
+            files: files.into(),
+        }))
+        .await;
+}
+
 async fn refuse_work_item(
     db: &app_database::Database,
     is_worker: bool,
@@ -1049,17 +1118,22 @@ async fn refuse_work_item(
     details: &[Arc<str>],
 ) -> FreeResult {
     if !is_worker {
-        return FreeResult::Unauthorized { request_id };
+        return FreeResult::Unauthorized(FreeResultInfo { request_id });
     }
     debug!(?request_id, ?authed_id, reason, "worker refused work item");
     match db
-        .requests_refuse(request_id.clone(), authed_id, reason, details)
+        .requests_refuse(
+            request_id.clone(),
+            AuthedId::from(authed_id),
+            reason,
+            details,
+        )
         .await
     {
         Ok(db_result) => (request_id, db_result).into(),
         Err(e) => {
             error!(?e, "refuse work request failed");
-            FreeResult::BackendError { request_id }
+            FreeResult::BackendError(FreeResultInfo { request_id })
         }
     }
 }
@@ -1067,18 +1141,23 @@ async fn refuse_work_item(
 /// Decode the `filesData` JSON string stored on a delivering row into typed
 /// wire file references. An empty/absent payload decodes to an empty list.
 /// Used only when mapping a successful `ackDelivery` claim to the wire result.
-fn decode_files_data(
-    files_data: Option<&str>,
-) -> Result<Vec<app_peer_comms::message::v1::common::file::FileReference>, String> {
-    use app_peer_comms::message::v1::common::file::FileReference;
+#[derive(Debug, thiserror::Error)]
+enum DecodeFilesDataError {
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    FileReference(#[from] FileReferenceError),
+}
+
+fn decode_files_data(files_data: Option<&str>) -> Result<Vec<FileReference>, DecodeFilesDataError> {
     let raw = files_data.unwrap_or("[]");
-    let db_files: Vec<app_database::entity::requests::file_reference::FileReference> =
-        serde_json::from_str(raw).map_err(|e| e.to_string())?;
-    db_files
+    let db_files = serde_json::from_str::<
+        Vec<app_database::entity::requests::file_reference::FileReference>,
+    >(raw)?;
+    Ok(db_files
         .into_iter()
         .map(std::convert::TryInto::<FileReference>::try_into)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())
+        .collect::<Result<Vec<_>, _>>()?)
 }
 
 /// Spawn a per-request watch task that holds both the global and per-authed
@@ -1090,11 +1169,11 @@ struct WatchPermits {
     _authed: tokio::sync::OwnedSemaphorePermit,
 }
 
-#[allow(clippy::significant_drop_tightening)]
+#[expect(clippy::significant_drop_tightening)]
 fn spawn_watch_request(
     state: SharedCentralState,
     tx: app_peer_comms::irpc::channel::mpsc::Sender<WorkRequestWatchEvent>,
-    request_id: app_peer_comms::message::v1::common::RequestId,
+    request_id: RequestId,
     watch_id: u64,
     authed_id: Arc<str>,
     conn: Connection,
@@ -1127,34 +1206,45 @@ fn spawn_watch_request(
             _global: global_permit,
             _authed: authed_permit,
         };
-        run_watch(
+        run_watch(WatchRequest {
             state,
             tx,
             request_id,
             watch_id,
-            authed_id.clone(),
+            authed_id: authed_id.clone(),
             conn,
             permits,
-        )
+        })
         .await;
         reclaim_per_authed_watch_state(&authed_id, &authed_state);
     })
 }
 
-async fn run_watch(
+struct WatchRequest {
     state: SharedCentralState,
     tx: app_peer_comms::irpc::channel::mpsc::Sender<WorkRequestWatchEvent>,
-    request_id: app_peer_comms::message::v1::common::RequestId,
+    request_id: RequestId,
     watch_id: u64,
     authed_id: Arc<str>,
     conn: Connection,
-    _permits: WatchPermits,
-) {
+    permits: WatchPermits,
+}
+
+async fn run_watch(watch: WatchRequest) {
+    let WatchRequest {
+        state,
+        tx,
+        request_id,
+        watch_id,
+        authed_id,
+        conn,
+        permits: _permits,
+    } = watch;
     // Initial requester-scoped lookup. Unavailable covers both non-owner
     // and nonexistent requests so an authenticated bot cannot probe ids.
     let initial = match state
         .db()
-        .requests_get_mine_by_id(request_id.clone(), authed_id.clone())
+        .requests_get_mine_by_id(request_id.clone(), authed_id.clone().into())
         .await
     {
         Ok(Some(row)) => row,
@@ -1179,7 +1269,7 @@ async fn run_watch(
 
     let stream = match state
         .db()
-        .requests_watch_mine_by_id(request_id, authed_id)
+        .requests_watch_mine_by_id(request_id, authed_id.into())
         .await
     {
         Ok(s) => s,

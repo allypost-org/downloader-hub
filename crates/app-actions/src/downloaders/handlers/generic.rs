@@ -12,7 +12,10 @@ use tracing::{debug, info, trace};
 use unicode_segmentation::UnicodeSegmentation;
 use url::Url;
 
-use super::{DownloadRequest, DownloadResult, Downloader, DownloaderError, DownloaderReturn};
+use super::{
+    DownloadRequest, DownloadResult, Downloader, DownloaderError, DownloaderReturn,
+    ExceededMaxFilesize,
+};
 use crate::{
     ActionCtx,
     downloaders::{DownloaderOptions, helpers::headers::content_disposition},
@@ -83,7 +86,7 @@ impl Generic {
         GenericDownloaderOptions::default()
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     pub async fn download_one(
         &self,
         request_info: &DownloadRequest,
@@ -98,7 +101,7 @@ impl Generic {
         info!(?url, dir = ?request_info.download_dir(), "Downloading with generic downloader");
 
         let mut res = Client::request_from_url(url)
-            .map_err(DownloaderError::Error)?
+            .map_err(|e| DownloaderError::Error(e.to_string()))?
             .headers(url.headers().clone());
 
         if let Some(timeout) = options.timeout {
@@ -123,14 +126,16 @@ impl Generic {
         if let (Some(limit), Some(content_length)) = (max_filesize, res.content_length())
             && content_length > limit.bytes().cast_unsigned()
         {
-            return Err(DownloaderError::ExceedsMaxFilesize { limit });
+            return Err(DownloaderError::ExceedsMaxFilesize(ExceededMaxFilesize {
+                limit,
+            }));
         }
 
         let mime_type = res.headers().get(header::CONTENT_TYPE).map(|x| x.to_str());
         debug!(?mime_type, "Got mime type");
         let mime_type = match mime_type {
             Some(Ok(mime_type)) => mime_type,
-            _ => "",
+            Some(Err(_)) | None => "",
         };
 
         let extension =
@@ -149,9 +154,9 @@ impl Generic {
             .and_then(|x| content_disposition::ContentDisposition::from_raw(x).ok())
             .and_then(|x| {
                 debug!(?x, "Got content disposition");
-                x.get_filename_ext()
+                x.filename_ext()
                     .and_then(content_disposition::ExtendedValue::try_decode)
-                    .or_else(|| x.get_filename().map(ToString::to_string))
+                    .or_else(|| x.filename().map(ToString::to_string))
                     .map(|x| {
                         let trunc_idx =
                             x.floor_char_boundary(MAX_FILENAME_LENGTH - 1 - taken_filename_len);
@@ -194,9 +199,9 @@ impl Generic {
                         "Failed to remove oversized partial download"
                     );
                 }
-                return Err(DownloaderError::ExceedsMaxFilesize {
+                return Err(DownloaderError::ExceedsMaxFilesize(ExceededMaxFilesize {
                     limit: max_filesize.expect("finite max bytes require a configured limit"),
-                });
+                }));
             }
 
             out_file

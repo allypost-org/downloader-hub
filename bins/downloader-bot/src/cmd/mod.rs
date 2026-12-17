@@ -17,8 +17,15 @@ pub async fn run(cfg: CmdConfig, rpc: Arc<RpcClient>, dependency_paths: Arc<Prog
     }
 }
 
-pub type CmdErr = Box<dyn std::error::Error + Send + Sync>;
-pub type CmdResult = Result<(), CmdErr>;
+#[derive(Debug, thiserror::Error)]
+pub enum CmdError {
+    #[error(transparent)]
+    Telegram(#[from] teloxide::RequestError),
+    #[error(transparent)]
+    Discord(#[from] Box<serenity::Error>),
+}
+
+pub type CmdResult = Result<(), CmdError>;
 
 impl CmdConfig {
     async fn run(self, rpc: Arc<RpcClient>, dependency_paths: Arc<ProgramPathConfig>) -> CmdResult {

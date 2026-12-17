@@ -1,11 +1,17 @@
 use std::{sync::Arc, time::Duration};
 
-use app_actions::{Actions, downloaders::DownloaderError};
-use app_helpers::{futures::task_controller::TaskController, temp_dir::TempDir};
+use app_actions::{
+    Actions,
+    downloaders::{DownloaderError, ExceededMaxFilesize},
+};
+use app_helpers::{fs::temp_dir::TempDir, futures::task_controller::TaskController};
 use app_peer_comms::{
     AccountPlaceRef, AccountUserRef, IrohBlobStatus, IrohBlobTicket, IrohHash, PeeringEndpoint,
     message::v1::{
-        central::work_request::{WorkRequest, WorkRequestInfo, request::WorkRequestMeta},
+        central::work_request::{
+            WorkRequest, WorkRequestInfo,
+            request::{WorkRequestMeta, WorkRequestParts},
+        },
         common::file::FileReference,
     },
 };
@@ -31,7 +37,7 @@ pub async fn process_work_request(
     let span = tracing::span!(tracing::Level::INFO, "do-request", id = %work_request.request_id());
     let _enter = span.enter();
 
-    let (info, meta) = work_request.into_parts();
+    let WorkRequestParts { info, meta } = work_request.into_parts();
 
     match info {
         WorkRequestInfo::DownloadAndFix(file_reference) => {
@@ -72,7 +78,7 @@ async fn process_download_and_fix(
     let ordered_by = request_meta.ordered_by;
     let ordered_in = request_meta.ordered_in;
 
-    let tmp_dir = TempDir::in_tmp(format!("downloader-agent.download-and-fix.{request_id}"));
+    let tmp_dir = TempDir::in_tmp(format!("downloader-agent.download-and-fix.{request_id}").into());
     let tmp_dir = match tmp_dir {
         Ok(x) => x,
         Err(e) => {
@@ -87,17 +93,17 @@ async fn process_download_and_fix(
 
     let res = tc
         .spawn(
-            download_and_fix(
+            download_and_fix(DownloadFixJob {
                 actions,
                 peering,
-                broadcaster.clone(),
+                broadcaster: broadcaster.clone(),
                 loop_state,
-                request_id.clone(),
+                request_id: request_id.clone(),
                 ordered_by,
                 ordered_in,
                 file_reference,
                 tmp_dir,
-            )
+            })
             .in_current_span(),
         )
         .await;
@@ -117,8 +123,7 @@ async fn process_download_and_fix(
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-async fn download_and_fix(
+struct DownloadFixJob {
     actions: Arc<Actions>,
     peering: Arc<PeeringEndpoint>,
     broadcaster: Broadcaster,
@@ -128,7 +133,22 @@ async fn download_and_fix(
     ordered_in: Option<AccountPlaceRef>,
     file_reference: FileReference,
     tmp_dir: TempDir,
-) {
+}
+
+#[expect(clippy::too_many_lines)]
+async fn download_and_fix(job: DownloadFixJob) {
+    let DownloadFixJob {
+        actions,
+        peering,
+        broadcaster,
+        loop_state,
+        request_id,
+        ordered_by,
+        ordered_in,
+        file_reference,
+        tmp_dir,
+    } = job;
+
     info!(?file_reference, "Downloading and fixing");
 
     match file_reference {
@@ -182,11 +202,7 @@ async fn download_and_fix(
                     "Extracted info"
                 );
 
-                let download_requests =
-                    app_actions::downloaders::DownloadRequest::from_extracted_info(
-                        &info,
-                        tmp_dir.path(),
-                    );
+                let download_requests = info.download_requests(tmp_dir.path());
 
                 debug!(?download_requests, "Download requests");
 
@@ -332,7 +348,6 @@ async fn download_and_fix(
     }
 }
 
-#[allow(clippy::too_many_lines)]
 async fn fix_stage_and_deliver(
     actions: Arc<Actions>,
     peering: Arc<PeeringEndpoint>,
@@ -343,56 +358,22 @@ async fn fix_stage_and_deliver(
 ) {
     let pe = peering.as_ref();
 
-    let mut fixed_paths = Vec::new();
-    let mut exceeded_max_filesize = false;
-    {
-        let mut errs = Vec::new();
-        for path in paths {
-            match actions.fix_file(path).await {
-                Ok(x) => {
-                    let exceeds_limit = if let Some(limit) = max_filesize {
-                        match tokio::fs::metadata(&x.file_path).await {
-                            Ok(metadata) => metadata.len() > limit.bytes().cast_unsigned(),
-                            Err(e) => {
-                                errs.push(format!(
-                                    "Failed to inspect fixed file {:?}: {e}",
-                                    x.file_path
-                                ));
-                                continue;
-                            }
-                        }
-                    } else {
-                        false
-                    };
+    let FixOutcome {
+        fixed_paths,
+        errs,
+        exceeded_max_filesize,
+    } = fix_paths(&actions, paths, max_filesize).await;
 
-                    if exceeds_limit {
-                        exceeded_max_filesize = true;
-                        errs.push(
-                            DownloaderError::ExceedsMaxFilesize {
-                                limit: max_filesize
-                                    .expect("exceeded limit requires a configured max filesize"),
-                            }
-                            .original_message(),
-                        );
-                    } else {
-                        fixed_paths.push(x.file_path);
-                    }
-                }
-                Err(e) => errs.push(e.to_string()),
-            }
-        }
-
-        if !errs.is_empty() {
-            broadcaster.send_work_request_add_errors(request_id.clone(), errs);
-        }
+    if !errs.is_empty() {
+        broadcaster.send_work_request_add_errors(request_id.clone(), errs);
     }
 
     if fixed_paths.is_empty() {
         debug!("No files left to fix");
         let reason = if exceeded_max_filesize {
-            DownloaderError::ExceedsMaxFilesize {
+            DownloaderError::ExceedsMaxFilesize(ExceededMaxFilesize {
                 limit: max_filesize.expect("exceeded limit requires a configured max filesize"),
-            }
+            })
             .original_message()
         } else {
             "No files left to fix".to_string()
@@ -485,20 +466,101 @@ async fn fix_stage_and_deliver(
     broadcaster.send_work_request_move_to_waiting_for_requester(request_id, served);
 }
 
+struct FixOutcome {
+    fixed_paths: Vec<std::path::PathBuf>,
+    errs: Vec<String>,
+    exceeded_max_filesize: bool,
+}
+
+async fn fix_paths(
+    actions: &Actions,
+    paths: Vec<std::path::PathBuf>,
+    max_filesize: Option<app_config::common::Size>,
+) -> FixOutcome {
+    let mut fixed_paths = Vec::new();
+    let mut errs = Vec::new();
+    let mut exceeded_max_filesize = false;
+
+    for path in paths {
+        let fixed = match actions.fix_file(path).await {
+            Ok(x) => x,
+            Err(e) => {
+                errs.push(e.to_string());
+                continue;
+            }
+        };
+
+        match exceeds_max_filesize(&fixed.file_path, max_filesize).await {
+            Ok(false) => fixed_paths.push(fixed.file_path),
+            Ok(true) => {
+                exceeded_max_filesize = true;
+                errs.push(
+                    DownloaderError::ExceedsMaxFilesize(ExceededMaxFilesize {
+                        limit: max_filesize
+                            .expect("exceeded limit requires a configured max filesize"),
+                    })
+                    .original_message(),
+                );
+            }
+            Err(e) => errs.push(e.to_string()),
+        }
+    }
+
+    FixOutcome {
+        fixed_paths,
+        errs,
+        exceeded_max_filesize,
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Failed to inspect fixed file {path:?}: {source}")]
+struct InspectFixedFileError {
+    path: std::path::PathBuf,
+    source: std::io::Error,
+}
+
+async fn exceeds_max_filesize(
+    path: &std::path::Path,
+    limit: Option<app_config::common::Size>,
+) -> Result<bool, InspectFixedFileError> {
+    let Some(limit) = limit else {
+        return Ok(false);
+    };
+
+    let metadata = tokio::fs::metadata(path)
+        .await
+        .map_err(|source| InspectFixedFileError {
+            path: path.to_path_buf(),
+            source,
+        })?;
+
+    Ok(metadata.len() > limit.bytes().cast_unsigned())
+}
+
 const BLOB_VISIBILITY_TIMEOUT: Duration = Duration::from_secs(15);
 const BLOB_VISIBILITY_POLL: Duration = Duration::from_millis(100);
 
-async fn wait_until_blob_visible(peering: &PeeringEndpoint, hash: IrohHash) -> anyhow::Result<()> {
+#[derive(Debug, thiserror::Error)]
+#[error("blob {hash} did not become visible within {BLOB_VISIBILITY_TIMEOUT:?}")]
+struct BlobNotVisible {
+    hash: IrohHash,
+}
+
+async fn wait_until_blob_visible(
+    peering: &PeeringEndpoint,
+    hash: IrohHash,
+) -> Result<(), BlobNotVisible> {
     let deadline = tokio::time::Instant::now() + BLOB_VISIBILITY_TIMEOUT;
     loop {
-        match peering.blobs.store().blobs().status(hash).await {
+        let status = peering.blobs.store().blobs().status(hash).await;
+        match status {
             Ok(IrohBlobStatus::Complete { .. }) => return Ok(()),
-            status => {
-                trace!(?hash, ?status, "Blob not visible yet");
-            }
+            Ok(status) => trace!(?hash, ?status, "Blob not visible yet"),
+            Err(e) => trace!(?hash, ?e, "Blob status lookup failed"),
         }
         if tokio::time::Instant::now() >= deadline {
-            anyhow::bail!("blob {hash} did not become visible within {BLOB_VISIBILITY_TIMEOUT:?}");
+            return Err(BlobNotVisible { hash });
         }
         tokio::time::sleep(BLOB_VISIBILITY_POLL).await;
     }

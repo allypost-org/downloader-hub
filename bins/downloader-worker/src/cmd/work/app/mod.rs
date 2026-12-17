@@ -5,23 +5,35 @@ use std::{
 
 use app_config::common::PeerCommsWorkerTicketFromApiConfig;
 use app_peer_comms::{
-    AccountPlaceRef, AccountUserRef, IrohEndpointAddr, PeeringEndpoint,
+    AccountPlaceRef, AccountUserRef, IrohEndpointAddr, PeeringEndpoint, irpc,
     message::v1::{
         central::{
-            get_work_item_result::GetWorkItemResult,
+            results::get_work_item_result::GetWorkItemResult,
             work_request::{WorkRequest, WorkRequestInfo},
         },
         common::file::FileReference,
     },
-    rpc::request::{Capabilities, HandlerEntry, SecretEntry},
+    rpc::{
+        AuthenticateError,
+        request::{Capabilities, HandlerEntry, SecretEntry, WorkerCapabilities},
+    },
 };
 use arc_swap::ArcSwapOption;
 use tracing::{debug, error, info, instrument};
 
-use crate::cmd::{
-    CmdResult,
-    work::rpc::{self, RefuseReason},
-};
+use crate::cmd::work::rpc::{self, RefuseReason};
+
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    #[error("Failed to connect to central: {0}")]
+    Connect(#[from] AuthenticateError),
+    #[error("RPC client not connected")]
+    NotConnected,
+    #[error("central backend error")]
+    BackendError,
+    #[error(transparent)]
+    WorkItem(#[from] irpc::Error),
+}
 
 pub(super) mod broadcaster;
 pub(super) mod helpers;
@@ -87,8 +99,8 @@ pub async fn run(
     loop_state: WorkerLoop,
     config: PeerCommsWorkerTicketFromApiConfig,
     central_addr: IrohEndpointAddr,
-) -> CmdResult {
-    let capabilities = Capabilities::Worker {
+) -> Result<(), RunError> {
+    let capabilities = Capabilities::Worker(WorkerCapabilities {
         extractors: actions
             .enabled_extractors()
             .map(|e| HandlerEntry {
@@ -113,7 +125,7 @@ pub async fn run(
                 description: f.description().to_string(),
             })
             .collect(),
-    };
+    });
 
     let rpc = rpc::RpcClient::connect(
         peering.as_ref(),
@@ -131,15 +143,15 @@ pub async fn run(
     info!("Connected to central (irpc); waiting for work via getWorkItem");
 
     let Some(rpc) = loop_state.rpc() else {
-        return Err("RPC client not connected".into());
+        return Err(RunError::NotConnected);
     };
 
     loop {
-        let work_request = match rpc.get_work_item().await {
+        let work_request = match rpc.work_item().await {
             Ok(GetWorkItemResult::Ok(item)) => *item,
             Ok(GetWorkItemResult::BackendError) => {
                 error!("central reported a backend error on getWorkItem");
-                return Err("central backend error".into());
+                return Err(RunError::BackendError);
             }
             Ok(GetWorkItemResult::Unauthorized) => {
                 error!(
@@ -192,7 +204,7 @@ pub(super) async fn refresh_dynamic_settings(loop_state: &WorkerLoop) {
         debug!("heartbeat failed");
         return;
     }
-    match rpc.get_log_settings().await {
+    match rpc.log_settings().await {
         Ok(app_peer_comms::rpc::request::LogSettingsResult::Ok(settings)) => {
             let settings = app_logger::LogFilterSettings {
                 console: settings.console,
@@ -205,7 +217,7 @@ pub(super) async fn refresh_dynamic_settings(loop_state: &WorkerLoop) {
         Ok(result) => debug!(?result, "central did not return log settings"),
         Err(e) => debug!(?e, "log settings request failed"),
     }
-    match rpc.get_secrets().await {
+    match rpc.secrets().await {
         Ok(app_peer_comms::rpc::request::SecretsResult::Ok(entries)) => {
             loop_state.set_secrets(entries);
         }

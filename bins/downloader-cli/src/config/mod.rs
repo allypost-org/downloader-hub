@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use app_actions::fixers::Fixer;
 use app_config::{
-    BootConfig, Dumpable,
+    BootConfig, Dumpable, InitConfigError,
     common::{self},
     validators::{
         directory::{validate_is_writable_directory, value_parser_parse_valid_directory},
@@ -38,6 +38,10 @@ pub struct Config {
 
     #[clap(flatten)]
     #[validate(nested)]
+    pub trash: common::TrashConfig,
+
+    #[clap(flatten)]
+    #[validate(nested)]
     #[serde(skip)]
     dump: DumpConfig,
 }
@@ -48,7 +52,7 @@ impl BootConfig for Config {
         self
     }
 
-    fn init_parsed() -> Result<Self, String> {
+    fn init_parsed() -> Result<Self, InitConfigError> {
         let mut parsed = Self::parse_validated();
 
         if parsed.run.no_auto_crop {

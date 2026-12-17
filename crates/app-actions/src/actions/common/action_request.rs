@@ -13,10 +13,10 @@ pub struct ActionRequest {
 
 impl ActionRequest {
     #[must_use]
-    pub fn new(file_path: PathBuf, output_dir: PathBuf) -> Self {
+    pub fn new(file_path: impl Into<PathBuf>, output_dir: impl Into<PathBuf>) -> Self {
         Self {
-            file_path,
-            output_dir,
+            file_path: file_path.into(),
+            output_dir: output_dir.into(),
             action_options: HashMap::new(),
         }
     }

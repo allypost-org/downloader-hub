@@ -1,5 +1,7 @@
 use app_config::{EntryCategory, EntryId};
 pub use common::{
+    ActivityPubError, BskyError, ExtractorError, ImgurError, InstagramError, NoHandlerForSoftware,
+    ThreadsError, TiktokError, TumblrError, TwitterError,
     extract_info_request::ExtractInfoRequest,
     extracted_info::{ExtractedInfo, ExtractedUrlInfo},
 };
@@ -28,12 +30,12 @@ pub trait Extractor: std::fmt::Debug {
         &self,
         ctx: &crate::ActionCtx,
         request: &ExtractInfoRequest,
-    ) -> Result<ExtractedInfo, String>;
+    ) -> Result<ExtractedInfo, ExtractorError>;
 }
 
 impl app_config::AsEntryId for dyn Extractor + Sync + Send {
     fn entry_id(&self) -> EntryId {
-        Extractor::entry_id(self)
+        EntryId::new(EntryCategory::Extractor, self.name())
     }
 }
 
@@ -42,7 +44,7 @@ pub async fn extract_info_with(
     ctx: &crate::ActionCtx,
     request: &ExtractInfoRequest,
     extractor: handlers::ExtractorEntry,
-) -> Result<ExtractedInfo, String> {
+) -> Result<ExtractedInfo, ExtractorError> {
     trace!("Extracting info");
 
     let info = extractor

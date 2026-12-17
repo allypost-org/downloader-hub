@@ -6,7 +6,6 @@ description.workspace = true
 license.workspace = true
 
 [dependencies]
-anyhow.workspace = true
 app-config.workspace = true
 app-database.workspace = true
 app-helpers.workspace = true
@@ -16,6 +15,7 @@ app-requests.workspace = true
 arc-swap.workspace = true
 clap.workspace = true
 const_format.workspace = true
+derive_more.workspace = true
 dotenvy = "0.15.7"
 futures.workspace = true
 http = "1.5.0"

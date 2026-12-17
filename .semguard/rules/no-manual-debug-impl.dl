@@ -1,0 +1,17 @@
+% `Debug` is derived, not written by hand: `#[derive(derive_more::Debug)]`.
+%
+% Shape the output with attributes instead of a hand-written impl: a field takes
+% `#[debug(skip)]`, `#[debug("[redacted]")]` or `#[debug("{:?}", url.as_str())]`,
+% and the type takes `#[debug("...")]` or `#[debug(bounds(...))]`. When a derive
+% cannot express it, say why with `semguard: -no-manual-debug-impl`.
+manual_debug_trait("Debug").
+manual_debug_trait("fmt::Debug").
+manual_debug_trait("std::fmt::Debug").
+manual_debug_trait("core::fmt::Debug").
+
+manual_debug(I, File, Line) :-
+    rust:trait_impl(I, _, Trait),
+    manual_debug_trait(Trait),
+    defined_at(I, File, Line).
+
+manual_debug(_, File, Line)

@@ -1,18 +1,18 @@
 import { useMemo, useState } from "react";
-import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation } from "@tanstack/react-query";
 import {
-  api,
   type AccountPlatform,
   type RequestInfoResponse,
   type RequestStatusType,
 } from "@/lib/api";
+import { requestMutations, requestQueries } from "@/lib/queries/requests";
 import { useAuthedNames } from "@/lib/useAuthedNames";
 import { useAccountNames } from "@/lib/useAccountNames";
 import { useAuthStore } from "@/stores/auth-store";
-import { useRequestColumns } from "@/lib/useRequestColumns";
+import { useRequestColumns } from "@/components/useRequestColumns";
 import { Button } from "@/components/ui/button";
 import { DataTable } from "@/components/DataTable";
-import { RequestDetail } from "@/pages/RequestDetail";
+import { RequestDetail } from "@/components/RequestDetail";
 import {
   Dialog,
   DialogContent,
@@ -30,15 +30,6 @@ export interface AccountRequestsListProps {
   emptyMessage?: string;
 }
 
-function accountQueryKey(
-  kind: "user" | "place",
-  platform: AccountPlatform,
-  accountId: string,
-  status?: RequestStatusType,
-) {
-  return ["requests", "by-account", kind, platform, accountId, status ?? "all"];
-}
-
 export function AccountRequestsList({
   kind,
   platform,
@@ -47,25 +38,15 @@ export function AccountRequestsList({
   emptyMessage,
 }: AccountRequestsListProps) {
   const [selected, setSelected] = useState<RequestInfoResponse | null>(null);
-  const qc = useQueryClient();
   const { name: authedName } = useAuthedNames();
   const accounts = useAccountNames();
   const readonly = useAuthStore((s) => s.me?.readonly ?? false);
 
   const list = useInfiniteQuery({
-    queryKey: accountQueryKey(kind, platform, accountId, status),
-    queryFn: ({ pageParam }) => {
-      const opts = {
-        limit: PAGE_SIZE,
-        cursor: pageParam || undefined,
-        status,
-      };
-      return kind === "user"
-        ? api.listRequestsByUser(platform, accountId, opts)
-        : api.listRequestsByPlace(platform, accountId, opts);
-    },
-    initialPageParam: "",
-    getNextPageParam: (last) => (last.isDone ? undefined : last.continueCursor),
+    ...requestQueries.list(
+      { by: "account", kind, platform, id: accountId, status },
+      { limit: PAGE_SIZE },
+    ),
     staleTime: 5_000,
   });
 
@@ -74,29 +55,13 @@ export function AccountRequestsList({
     [list.data],
   );
 
-  function invalidate() {
-    void qc.invalidateQueries({ queryKey: ["requests"] });
-  }
-
-  const retry = useMutation({
-    mutationFn: (id: string) => api.retryRequest(id),
-    onSuccess: invalidate,
-  });
-  const cancel = useMutation({
-    mutationFn: (id: string) => api.cancelRequest(id),
-    onSuccess: invalidate,
-  });
+  const retry = useMutation(requestMutations.retry());
+  const cancel = useMutation(requestMutations.cancel());
   const remove = useMutation({
-    mutationFn: (id: string) => api.removeRequest(id),
-    onSuccess: () => {
-      invalidate();
-      setSelected(null);
-    },
+    ...requestMutations.remove(),
+    onSuccess: () => setSelected(null),
   });
-  const clearRefusals = useMutation({
-    mutationFn: (id: string) => api.clearRefusals(id),
-    onSuccess: invalidate,
-  });
+  const clearRefusals = useMutation(requestMutations.clearRefusals());
 
   function confirmAction(action: string, fn: () => void) {
     if (window.confirm(`${action}? This cannot be undone.`)) fn();

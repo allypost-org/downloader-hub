@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
-import { api } from "@/lib/api";
+import { authedQueries } from "@/lib/queries/authed";
+import { liveQueries } from "@/lib/queries/live";
 
 /**
  * Resolves authed ids to display names. Prefers the WS-pushed `authed-names`
@@ -7,18 +8,10 @@ import { api } from "@/lib/api";
  * `listAuthed` if no WS snapshot has arrived yet.
  */
 export function useAuthedNames() {
-  // Reactive view onto the WS-pushed name map. The `queryFn` is a no-op
-  // placeholder - the data is populated externally by `useLiveStream` via
-  // `qc.setQueryData(["authed-names"], ...)`.
-  const live = useQuery<Record<string, string> | null>({
-    queryKey: ["authed-names"],
-    queryFn: () => null,
-    staleTime: Infinity,
-  });
+  const live = useQuery(liveQueries.authedNames());
 
   const fallback = useQuery({
-    queryKey: ["authed"],
-    queryFn: () => api.listAuthed(),
+    ...authedQueries.list(),
     staleTime: 60_000,
     enabled: !live.data,
   });

@@ -1,6 +1,11 @@
 use std::{collections::HashMap, sync::Arc};
 
-use app_database::{Database, api::requests::RequestCounts, error::ResponseError};
+use app_database::{
+    Database,
+    api::{accounts::AccountStreamSnapshot, requests::RequestCounts},
+    entity::accounts::Platform,
+    error::ResponseError,
+};
 use axum::{
     extract::{
         State, WebSocketUpgrade,
@@ -13,7 +18,7 @@ use serde::Serialize;
 use tokio::sync::broadcast;
 use tracing::{debug, warn};
 
-use super::{AppState, auth::AdminSession};
+use super::auth::AdminSession;
 
 const BUS_CAPACITY: usize = 256;
 
@@ -27,10 +32,15 @@ pub struct AccountNamesPayload {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AuthedNamesPayload {
+    pub names: NamesMap,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum LiveEvent {
     Counts(RequestCounts),
-    AuthedNames { names: NamesMap },
+    AuthedNames(AuthedNamesPayload),
     AccountNames(AccountNamesPayload),
     RequestsChanged,
     Resync,
@@ -76,7 +86,7 @@ fn spawn_counts_source(db: &Arc<Database>, bus: &LiveBus) {
             "counts",
             db.requests_watch_counts().await,
             {
-                let mut last: Option<RequestCounts> = None;
+                let mut last = None;
                 move |counts| {
                     if last.as_ref() == Some(&counts) {
                         tracing::trace!(?last, "last `counts` didn't change");
@@ -100,18 +110,18 @@ fn spawn_authed_names_source(db: &Arc<Database>, bus: &LiveBus) {
             "authed-names",
             db.authed_watch_full().await,
             {
-                let mut last: Option<NamesMap> = None;
+                let mut last = None;
                 move |rows| {
-                    let names: NamesMap = rows
+                    let names = rows
                         .iter()
                         .map(|a| (a.id.clone(), a.name.to_string()))
-                        .collect();
+                        .collect::<NamesMap>();
                     if last.as_ref() == Some(&names) {
                         tracing::trace!(?last, "last `authed-names` didn't change");
                         return None;
                     }
                     last = Some(names.clone());
-                    Some(LiveEvent::AuthedNames { names })
+                    Some(LiveEvent::AuthedNames(AuthedNamesPayload { names }))
                 }
             },
             bus,
@@ -128,35 +138,9 @@ fn spawn_account_names_source(db: &Arc<Database>, bus: &LiveBus) {
             "account-names",
             db.accounts_watch_for_stream().await,
             {
-                let mut last: Option<AccountNamesPayload> = None;
+                let mut last = None;
                 move |snapshot| {
-                    let users = snapshot
-                        .users
-                        .iter()
-                        .map(|u| {
-                            let key = format!("{}:{}", u.platform, u.platform_id);
-                            let label = u
-                                .display_name
-                                .clone()
-                                .or_else(|| u.username.clone())
-                                .unwrap_or_else(|| u.platform_id.clone());
-                            (key.into(), label)
-                        })
-                        .collect::<NamesMap>();
-                    let places = snapshot
-                        .places
-                        .iter()
-                        .map(|p| {
-                            let key = format!("{}:{}", p.platform, p.platform_id);
-                            let label = p
-                                .name
-                                .clone()
-                                .or_else(|| p.username.clone())
-                                .unwrap_or_else(|| p.platform_id.clone());
-                            (key.into(), label)
-                        })
-                        .collect::<NamesMap>();
-                    let payload = AccountNamesPayload { users, places };
+                    let payload = account_names(&snapshot);
                     if last.as_ref() == Some(&payload) {
                         tracing::trace!(?last, "last `account-names` didn't change");
                         return None;
@@ -171,6 +155,40 @@ fn spawn_account_names_source(db: &Arc<Database>, bus: &LiveBus) {
     });
 }
 
+fn account_names(snapshot: &AccountStreamSnapshot) -> AccountNamesPayload {
+    let users = snapshot
+        .users
+        .iter()
+        .map(|u| {
+            (
+                name_key(u.platform, &u.platform_id),
+                u.display_name
+                    .clone()
+                    .or_else(|| u.username.clone())
+                    .unwrap_or_else(|| u.platform_id.clone()),
+            )
+        })
+        .collect::<NamesMap>();
+    let places = snapshot
+        .places
+        .iter()
+        .map(|p| {
+            (
+                name_key(p.platform, &p.platform_id),
+                p.name
+                    .clone()
+                    .or_else(|| p.username.clone())
+                    .unwrap_or_else(|| p.platform_id.clone()),
+            )
+        })
+        .collect::<NamesMap>();
+    AccountNamesPayload { users, places }
+}
+
+fn name_key(platform: Platform, platform_id: &str) -> Arc<str> {
+    format!("{platform}:{platform_id}").into()
+}
+
 fn spawn_requests_changed_source(db: &Arc<Database>, bus: &LiveBus) {
     let db = Arc::clone(db);
     let bus = bus.clone();
@@ -179,7 +197,7 @@ fn spawn_requests_changed_source(db: &Arc<Database>, bus: &LiveBus) {
             "requests-changed",
             db.requests_watch_latest_change().await,
             {
-                let mut last: Option<Option<u64>> = None;
+                let mut last = None;
                 move |change| {
                     if last == Some(change.last_modified) {
                         tracing::trace!(?last, "last `requests-changed` didn't change");
@@ -229,13 +247,12 @@ async fn drive_source<S, T, M>(
     warn!(name, "live source stream ended");
 }
 
-#[allow(clippy::needless_pass_by_value)]
 pub async fn ws_stream(
     _session: AdminSession,
-    State(state): State<AppState>,
+    State(bus): State<LiveBus>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    ws.on_upgrade(move |socket| handle_stream_socket(socket, state.bus))
+    ws.on_upgrade(move |socket| handle_stream_socket(socket, bus))
 }
 
 async fn handle_stream_socket(socket: WebSocket, bus: LiveBus) {

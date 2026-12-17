@@ -14,7 +14,6 @@ use super::super::TelegramBot;
 use crate::cmd::telegram::bot::helpers::retried::try_send_to_retrying;
 
 #[derive(Clone, Serialize, Deserialize)]
-#[allow(clippy::struct_field_names)]
 pub struct StatusMessage {
     chat_id: ChatId,
     msg_id: MessageId,

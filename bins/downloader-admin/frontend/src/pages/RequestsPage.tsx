@@ -1,26 +1,22 @@
 import { useMemo, useState } from "react";
-import {
-  useMutation,
-  useInfiniteQuery,
-  useQuery,
-  useQueryClient,
-} from "@tanstack/react-query";
+import { useMutation, useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
 import {
-  api,
   type AccountPlatform,
   type RequestInfoResponse,
   type RequestStatusType,
 } from "@/lib/api";
+import { accountQueries } from "@/lib/queries/accounts";
+import { requestMutations, requestQueries } from "@/lib/queries/requests";
 import { useAuthedNames } from "@/lib/useAuthedNames";
 import { useAccountNames } from "@/lib/useAccountNames";
 import { useAuthStore } from "@/stores/auth-store";
-import { useRequestColumns } from "@/lib/useRequestColumns";
+import { useRequestColumns } from "@/components/useRequestColumns";
 import { AccountAutocomplete } from "@/components/AccountAutocomplete";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { DataTable } from "@/components/DataTable";
-import { RequestDetail } from "@/pages/RequestDetail";
+import { RequestDetail } from "@/components/RequestDetail";
 
 const TABS = ["failed", "pending", "inProgress", "delivering", "done"] as const;
 const PLATFORMS = ["telegram", "discord"] as const;
@@ -77,7 +73,6 @@ export function RequestsPage() {
       filterId: parseAsString.withDefault(""),
     });
   const [selected, setSelected] = useState<RequestInfoResponse | null>(null);
-  const qc = useQueryClient();
   const { name: authedName } = useAuthedNames();
   const accounts = useAccountNames();
   const readonly = useAuthStore((s) => s.me?.readonly ?? false);
@@ -91,52 +86,35 @@ export function RequestsPage() {
   const normalizedFilterId = normalizeFilterId(filterId);
 
   const accountUsers = useQuery({
-    queryKey: ["accounts", "users"],
-    queryFn: () => api.listAccountUsers(),
+    ...accountQueries.users(),
     enabled: filterKind === "user" || filterKind === "place",
     staleTime: 30_000,
   });
   const accountPlaces = useQuery({
-    queryKey: ["accounts", "places"],
-    queryFn: () => api.listAccountPlaces(),
+    ...accountQueries.places(),
     enabled: filterKind === "user" || filterKind === "place",
     staleTime: 30_000,
   });
 
   const counts = useQuery({
-    queryKey: ["request-counts"],
-    queryFn: () => api.requestCounts(),
+    ...requestQueries.counts(),
     refetchInterval: 10_000,
   });
 
+  const page = { limit: PAGE_SIZE, initialCursor: cursor };
   const list = useInfiniteQuery({
-    queryKey: filter
-      ? [
-          "requests",
-          "by-account",
-          filter.filterKind,
-          filter.filterPlatform,
-          filter.filterId,
-          tab,
-        ]
-      : ["requests", tab],
-    queryFn: ({ pageParam }) => {
-      const opts = { limit: PAGE_SIZE, cursor: pageParam || undefined };
-      if (filter) {
-        return filter.filterKind === "user"
-          ? api.listRequestsByUser(filter.filterPlatform, filter.filterId, {
-              ...opts,
-              status: tab,
-            })
-          : api.listRequestsByPlace(filter.filterPlatform, filter.filterId, {
-              ...opts,
-              status: tab,
-            });
-      }
-      return api.listRequests(tab, opts);
-    },
-    initialPageParam: cursor || "",
-    getNextPageParam: (last) => (last.isDone ? undefined : last.continueCursor),
+    ...requestQueries.list(
+      filter
+        ? {
+            by: "account",
+            kind: filter.filterKind,
+            platform: filter.filterPlatform,
+            id: filter.filterId,
+            status: tab,
+          }
+        : { by: "status", status: tab },
+      page,
+    ),
     staleTime: 5_000,
   });
 
@@ -163,29 +141,13 @@ export function RequestsPage() {
     });
   }
 
-  function invalidateRequests() {
-    void qc.invalidateQueries({ queryKey: ["requests"] });
-  }
-
-  const retry = useMutation({
-    mutationFn: (id: string) => api.retryRequest(id),
-    onSuccess: invalidateRequests,
-  });
-  const cancel = useMutation({
-    mutationFn: (id: string) => api.cancelRequest(id),
-    onSuccess: invalidateRequests,
-  });
+  const retry = useMutation(requestMutations.retry());
+  const cancel = useMutation(requestMutations.cancel());
   const remove = useMutation({
-    mutationFn: (id: string) => api.removeRequest(id),
-    onSuccess: () => {
-      invalidateRequests();
-      setSelected(null);
-    },
+    ...requestMutations.remove(),
+    onSuccess: () => setSelected(null),
   });
-  const clearRefusals = useMutation({
-    mutationFn: (id: string) => api.clearRefusals(id),
-    onSuccess: invalidateRequests,
-  });
+  const clearRefusals = useMutation(requestMutations.clearRefusals());
 
   function confirmAction(action: string, fn: () => void) {
     if (window.confirm(`${action}? This cannot be undone.`)) fn();

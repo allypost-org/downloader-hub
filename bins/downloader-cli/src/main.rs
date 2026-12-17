@@ -22,7 +22,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 mod config;
 
 #[tokio::main]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 async fn main() {
     init_log();
 
@@ -33,6 +33,7 @@ async fn main() {
             config.endpoint.clone(),
             config.dependency_paths.clone(),
             config.request.clone(),
+            config.trash.clone(),
         )),
         config.disabled_entries.entries.clone(),
     );
@@ -55,7 +56,7 @@ async fn main() {
                 urls.push(url);
                 continue;
             }
-            Err(e) => errs.push(e),
+            Err(e) => errs.push(e.to_string()),
         }
 
         match parse_file(x) {
@@ -63,7 +64,7 @@ async fn main() {
                 files.push(file);
                 continue;
             }
-            Err(e) => errs.push(e),
+            Err(e) => errs.push(e.to_string()),
         }
 
         warn!("Failed to parse {x:?} as URL or file: {errs:?}");
@@ -105,7 +106,9 @@ async fn main() {
         .collect::<Vec<_>>();
     debug!(urls = ?downloaded_urls, "Downloaded urls");
 
-    let (downloaded, failed_downloaded) = split_vec_err(downloaded_urls);
+    let split = split_vec_err(downloaded_urls);
+    let downloaded = split.ok;
+    let failed_downloaded = split.err;
     info!(
         "Download completed: downloaded {} files, failed to download {} files",
         downloaded.len(),
@@ -126,7 +129,7 @@ async fn main() {
             let actions = actions.clone();
             async move {
                 actions
-                    .fix_file(&x)
+                    .fix_file(x.as_path())
                     .await
                     .map(|n| (x.clone(), n))
                     .map_err(|e| (x, e))
@@ -136,7 +139,9 @@ async fn main() {
         .collect::<Vec<_>>()
         .await;
 
-    let (fixed, failed_fixed) = split_vec_err(fixed_files);
+    let split = split_vec_err(fixed_files);
+    let fixed = split.ok;
+    let failed_fixed = split.err;
     info!(
         "Fixing completed: fixed {} files, failed to fix {} files",
         fixed.len(),
@@ -182,9 +187,9 @@ async fn main() {
         }
     }
 
-    let (partially_failed_downloaded, failed_downloaded): (Vec<_>, Vec<_>) = failed_downloaded
+    let (partially_failed_downloaded, failed_downloaded) = failed_downloaded
         .into_iter()
-        .partition(|(_url, x)| x.is_soft_error());
+        .partition::<Vec<_>, _>(|(_url, x)| x.is_soft_error());
 
     for (x, e) in partially_failed_downloaded {
         warn!("Failed to download {x:?} (marked as soft error): {e}");
@@ -207,23 +212,31 @@ async fn main() {
     }
 }
 
-fn split_vec_err<T: Debug, E: Debug>(v: Vec<Result<T, E>>) -> (Vec<T>, Vec<E>) {
-    v.into_iter()
-        .fold((vec![], vec![]), |(mut acc_ok, mut acc_err), x| {
-            match x {
-                Ok(x) => {
-                    acc_ok.push(x);
-                }
-                Err(e) => {
-                    acc_err.push(e);
-                }
-            }
-
-            (acc_ok, acc_err)
-        })
+struct Split<T, E> {
+    ok: Vec<T>,
+    err: Vec<E>,
 }
 
-fn print_errors<T: Sized>(name: &str, maybe_errors: Vec<Result<T, String>>) -> Vec<T> {
+fn split_vec_err<T: Debug, E: Debug>(v: Vec<Result<T, E>>) -> Split<T, E> {
+    let mut split = Split {
+        ok: Vec::new(),
+        err: Vec::new(),
+    };
+
+    for x in v {
+        match x {
+            Ok(x) => split.ok.push(x),
+            Err(e) => split.err.push(e),
+        }
+    }
+
+    split
+}
+
+fn print_errors<T: Sized, E: std::fmt::Display>(
+    name: &str,
+    maybe_errors: Vec<Result<T, E>>,
+) -> Vec<T> {
     let errors = maybe_errors
         .iter()
         .filter_map(|maybe_err| maybe_err.as_ref().err())
@@ -244,55 +257,74 @@ fn print_errors<T: Sized>(name: &str, maybe_errors: Vec<Result<T, String>>) -> V
         .collect()
 }
 
-fn get_explicit_urls(run: &RunConfig) -> Vec<Result<url::Url, String>> {
+#[derive(Debug, thiserror::Error)]
+#[error("Failed to parse {input:?} as URL: {source}")]
+struct InvalidUrl {
+    input: String,
+    source: url::ParseError,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Failed to parse {input:?} as path: {source}")]
+struct InvalidPath {
+    input: PathBuf,
+    source: FileError,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum FileError {
+    #[error("File does not exist")]
+    Missing,
+    #[error("Is not a file")]
+    NotAFile,
+}
+
+fn get_explicit_urls(run: &RunConfig) -> Vec<Result<url::Url, InvalidUrl>> {
     run.entries_group
         .urls
         .iter()
-        .map(|x| (x, parse_url(x)))
-        .map(|(u, maybe_err)| match maybe_err {
-            Ok(x) => Ok(x),
-            Err(err) => Err(format!("Failed to parse {u:?} as URL: {err}")),
+        .map(|u| {
+            parse_url(u).map_err(|source| InvalidUrl {
+                input: u.clone(),
+                source,
+            })
         })
         .collect::<Vec<_>>()
 }
 
-fn parse_url(u: &str) -> Result<url::Url, String> {
-    url::Url::parse(u).map_err(|x| x.to_string())
+fn parse_url(u: &str) -> Result<url::Url, url::ParseError> {
+    url::Url::parse(u)
 }
 
-fn get_explicit_split_files(run: &RunConfig) -> Vec<Result<PathBuf, String>> {
-    run.entries_group
-        .split_files
+fn get_explicit_split_files(run: &RunConfig) -> Vec<Result<PathBuf, InvalidPath>> {
+    parse_files(&run.entries_group.split_files)
+}
+
+fn get_explicit_files(run: &RunConfig) -> Vec<Result<PathBuf, InvalidPath>> {
+    parse_files(&run.entries_group.files)
+}
+
+fn parse_files(files: &[PathBuf]) -> Vec<Result<PathBuf, InvalidPath>> {
+    files
         .iter()
-        .map(|x| (x, parse_file(x)))
-        .map(|(f, maybe_err)| match maybe_err {
-            Ok(x) => Ok(x),
-            Err(err) => Err(format!("Failed to parse {f:?} as path: {err}")),
+        .map(|f| {
+            parse_file(f).map_err(|source| InvalidPath {
+                input: f.clone(),
+                source,
+            })
         })
         .collect::<Vec<_>>()
 }
 
-fn get_explicit_files(run: &RunConfig) -> Vec<Result<PathBuf, String>> {
-    run.entries_group
-        .files
-        .iter()
-        .map(|x| (x, parse_file(x)))
-        .map(|(f, maybe_err)| match maybe_err {
-            Ok(x) => Ok(x),
-            Err(err) => Err(format!("Failed to parse {f:?} as path: {err}")),
-        })
-        .collect::<Vec<_>>()
-}
-
-fn parse_file<T: Into<PathBuf>>(f: T) -> Result<PathBuf, String> {
+fn parse_file<T: Into<PathBuf>>(f: T) -> Result<PathBuf, FileError> {
     let f = f.into();
 
     if !f.exists() {
-        return Err("File does not exist".to_string());
+        return Err(FileError::Missing);
     }
 
     if !f.is_file() {
-        return Err("Is not a file".to_string());
+        return Err(FileError::NotAFile);
     }
 
     Ok(f)

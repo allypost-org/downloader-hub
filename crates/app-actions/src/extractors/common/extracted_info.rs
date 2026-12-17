@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 use app_requests::UrlWithMeta;
 use http::header::IntoHeaderName;
@@ -8,7 +8,7 @@ use url::Url;
 use super::extract_info_request::ExtractInfoRequest;
 use crate::{
     common::fallible::TaskFallible,
-    downloaders::{Downloader, DownloaderOptions},
+    downloaders::{DownloadRequest, Downloader, DownloaderOptions},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,8 +18,7 @@ pub struct ExtractedInfo {
     pub meta: HashMap<String, serde_json::Value>,
 }
 impl ExtractedInfo {
-    #[must_use]
-    fn new<U, I>(req: &ExtractInfoRequest, urls: U) -> Self
+    pub fn from_urls<U, I>(req: &ExtractInfoRequest, urls: U) -> Self
     where
         U: IntoIterator<Item = I>,
         I: Into<ExtractedUrlInfo>,
@@ -29,14 +28,6 @@ impl ExtractedInfo {
             urls: urls.into_iter().map(Into::into).collect(),
             meta: HashMap::new(),
         }
-    }
-
-    pub fn from_urls<U, I>(req: &ExtractInfoRequest, urls: U) -> Self
-    where
-        U: IntoIterator<Item = I>,
-        I: Into<ExtractedUrlInfo>,
-    {
-        Self::new(req, urls)
     }
 
     #[must_use]
@@ -112,6 +103,14 @@ impl ExtractedInfo {
         self.urls.dedup();
         self
     }
+
+    #[must_use]
+    pub fn download_requests(&self, download_dir: &Path) -> Vec<DownloadRequest> {
+        self.urls
+            .iter()
+            .map(|x| x.to_download_request(download_dir))
+            .collect()
+    }
 }
 
 pub type PreferredDownloader = Arc<dyn Downloader>;
@@ -186,6 +185,17 @@ impl ExtractedUrlInfo {
         self.fallible = TaskFallible::CanFail;
         self
     }
+
+    #[must_use]
+    pub fn to_download_request(&self, download_dir: &Path) -> DownloadRequest {
+        DownloadRequest {
+            url: self.url.clone(),
+            download_dir: download_dir.to_path_buf(),
+            preferred_downloader: self.preferred_downloader.clone(),
+            downloader_options: self.downloader_options.clone(),
+            fallible: self.fallible,
+        }
+    }
 }
 
 impl ExtractedUrlInfo {
@@ -202,24 +212,6 @@ impl ExtractedUrlInfo {
 
 impl From<UrlWithMeta> for ExtractedUrlInfo {
     fn from(url: UrlWithMeta) -> Self {
-        Self::new(url)
-    }
-}
-
-impl From<String> for ExtractedUrlInfo {
-    fn from(url: String) -> Self {
-        Self::new(url)
-    }
-}
-
-impl From<&String> for ExtractedUrlInfo {
-    fn from(url: &String) -> Self {
-        Self::new(url)
-    }
-}
-
-impl From<&str> for ExtractedUrlInfo {
-    fn from(url: &str) -> Self {
         Self::new(url)
     }
 }

@@ -1,6 +1,6 @@
 use std::process::Stdio;
 
-use app_helpers::{
+use app_helpers::fs::{
     file_name::file_name_with_suffix,
     file_type::{infer_file_type, mime},
 };
@@ -9,7 +9,7 @@ use tracing::trace;
 
 use crate::{
     ActionCtx,
-    actions::{Action, ActionError, ActionRequest, ActionResult},
+    actions::{Action, ActionError, ActionRequest, ActionResult, CompactMediaError},
 };
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -30,7 +30,7 @@ impl Action for CompactMedia {
 
         let file_mime = match file_mime {
             Ok(Ok(x)) => x,
-            _ => return false,
+            Ok(Err(_)) | Err(_) => return false,
         };
 
         matches!(file_mime.type_(), mime::VIDEO | mime::AUDIO)
@@ -66,16 +66,12 @@ impl Action for CompactMedia {
 
         trace!("Running command: {cmd:?}");
 
-        let output = cmd.output().await.map_err(|e| {
-            ActionError::FailedAction(format!("Failed to run ffmpeg: {e:?}").into())
-        })?;
+        let output = cmd.output().await.map_err(CompactMediaError::RunFfmpeg)?;
 
         trace!("Command output: {output:?}");
 
         if !output.status.success() {
-            return Err(ActionError::FailedAction(
-                format!("ffmpeg exited with error code {output:?}").into(),
-            ));
+            return Err(CompactMediaError::FfmpegFailed(output).into());
         }
 
         Ok(ActionResult::path(request, output_file_path))

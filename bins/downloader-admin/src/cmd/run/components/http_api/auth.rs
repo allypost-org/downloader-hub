@@ -8,8 +8,6 @@ use axum_extra::extract::cookie::{Cookie, Expiration, Key, SameSite, SignedCooki
 use cookie::time::{Duration as TimeDuration, OffsetDateTime};
 use serde::{Deserialize, Serialize};
 
-use super::AppState;
-
 const SESSION_COOKIE: &str = "admin_session";
 const SESSION_TTL_SECS: i64 = 12 * 60 * 60;
 
@@ -25,17 +23,10 @@ impl SessionKey {
     pub fn new(secret: &[u8]) -> Self {
         Self(Arc::new(Key::derive_from(secret)))
     }
-}
 
-impl FromRef<AppState> for SessionKey {
-    fn from_ref(state: &AppState) -> Self {
-        Self(state.session_key.0.clone())
-    }
-}
-
-impl FromRef<AppState> for Key {
-    fn from_ref(state: &AppState) -> Self {
-        state.session_key.0.as_ref().clone()
+    #[must_use]
+    pub fn cookie_key(&self) -> Key {
+        self.0.as_ref().clone()
     }
 }
 
@@ -63,7 +54,7 @@ pub fn build_session_cookie(claims: &SessionClaims) -> Cookie<'static> {
 
 pub fn read_claims(jar: &SignedCookieJar) -> Option<SessionClaims> {
     let cookie = jar.get(SESSION_COOKIE)?;
-    let claims: SessionClaims = serde_json::from_str(cookie.value()).ok()?;
+    let claims = serde_json::from_str::<SessionClaims>(cookie.value()).ok()?;
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
@@ -75,13 +66,14 @@ pub fn read_claims(jar: &SignedCookieJar) -> Option<SessionClaims> {
 
 pub struct AdminSession(pub SessionClaims);
 
-impl FromRequestParts<AppState> for AdminSession {
+impl<S> FromRequestParts<S> for AdminSession
+where
+    S: Send + Sync,
+    Key: FromRef<S>,
+{
     type Rejection = StatusCode;
 
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &AppState,
-    ) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let jar = SignedCookieJar::from_request_parts(parts, state)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -105,13 +97,14 @@ impl AdminSession {
 /// `readonly = true`. Use on any handler that mutates state.
 pub struct WriteSession(pub AdminSession);
 
-impl FromRequestParts<AppState> for WriteSession {
+impl<S> FromRequestParts<S> for WriteSession
+where
+    S: Send + Sync,
+    Key: FromRef<S>,
+{
     type Rejection = StatusCode;
 
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &AppState,
-    ) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let session = AdminSession::from_request_parts(parts, state).await?;
         if session.readonly() {
             return Err(StatusCode::FORBIDDEN);

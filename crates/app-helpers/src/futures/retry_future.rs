@@ -18,7 +18,27 @@ pub static DEFAULT_RETRY_DELAYS: [Duration; 12] = [
     Duration::from_mins(1),
 ];
 
-pub type RetriedResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+#[derive(Debug, thiserror::Error)]
+#[error("{name} exhausted max_total_attempts ({max})")]
+pub struct RetryExhausted<E>
+where
+    E: std::error::Error + 'static,
+{
+    pub name: &'static str,
+    pub max: usize,
+    // `None` when the final attempt succeeded (`keep_running` counts clean exits too).
+    #[source]
+    pub last_error: Option<E>,
+}
+
+#[derive(Debug)]
+pub struct RetriedOutcome<T, E>
+where
+    E: std::error::Error + 'static,
+{
+    pub name: &'static str,
+    pub result: Result<T, RetryExhausted<E>>,
+}
 
 #[derive(Debug, Clone)]
 pub struct RetryConfig {
@@ -29,11 +49,6 @@ pub struct RetryConfig {
 }
 
 impl RetryConfig {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     #[must_use]
     pub fn with_retry_delays(mut self, retry_delays: Arc<[Duration]>) -> Self {
         self.retry_delays = retry_delays;
@@ -83,42 +98,45 @@ impl Default for RetryJitter {
     }
 }
 
-pub async fn keep_running<F, T>(
+pub async fn keep_running<F, T, E>(
     name: &'static str,
     f: Box<dyn Fn() -> F + Send + Sync>,
     config: RetryConfig,
-) -> (&'static str, RetriedResult<T>)
+) -> RetriedOutcome<T, E>
 where
-    F: std::future::Future<Output = RetriedResult<T>>,
+    F: std::future::Future<Output = Result<T, E>>,
+    E: std::error::Error + 'static,
 {
     run_retried_impl(name, f, config, false).await
 }
 
-pub async fn run_retried<F, T>(
+pub async fn run_retried<F, T, E>(
     name: &'static str,
     f: Box<dyn Fn() -> F + Send + Sync>,
     config: RetryConfig,
-) -> (&'static str, RetriedResult<T>)
+) -> RetriedOutcome<T, E>
 where
-    F: std::future::Future<Output = RetriedResult<T>>,
+    F: std::future::Future<Output = Result<T, E>>,
+    E: std::error::Error + 'static,
 {
     run_retried_impl(name, f, config, true).await
 }
 
-async fn run_retried_impl<F, T>(
+async fn run_retried_impl<F, T, E>(
     name: &'static str,
     f: Box<dyn Fn() -> F + Send + Sync>,
     config: RetryConfig,
     return_on_success: bool,
-) -> (&'static str, RetriedResult<T>)
+) -> RetriedOutcome<T, E>
 where
-    F: std::future::Future<Output = RetriedResult<T>>,
+    F: std::future::Future<Output = Result<T, E>>,
+    E: std::error::Error + 'static,
 {
     const TAIL_LOOP: usize = 3;
     const TAIL_WARN_EVERY: usize = 10;
 
     let mut tries = 0;
-    let mut tail_iters: usize = 0;
+    let mut tail_iters = 0usize;
 
     loop {
         let sleep_time = match config.retry_delays.len() {
@@ -156,17 +174,22 @@ where
         info!(?tries, "Starting {name}");
 
         let started_at = Instant::now();
-        match f().await {
+        let last_error = match f().await {
             Ok(x) => {
                 if return_on_success {
-                    return (name, Ok(x));
+                    return RetriedOutcome {
+                        name,
+                        result: Ok(x),
+                    };
                 }
                 info!("{name} exited successfully");
+                None
             }
             Err(e) => {
                 warn!(?e, "{name} exited with error");
+                Some(e)
             }
-        }
+        };
 
         if let Some(reset_retries_after) = config.reset_retries_after
             && started_at.elapsed() >= reset_retries_after
@@ -188,10 +211,14 @@ where
                 ?tries,
                 max, "{name} exhausted max_total_attempts; giving up"
             );
-            return (
+            return RetriedOutcome {
                 name,
-                Err(format!("{name} exhausted max_total_attempts ({max})").into()),
-            );
+                result: Err(RetryExhausted {
+                    name,
+                    max,
+                    last_error,
+                }),
+            };
         }
 
         debug!(

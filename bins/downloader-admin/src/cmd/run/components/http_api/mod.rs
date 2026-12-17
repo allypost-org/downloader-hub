@@ -4,9 +4,11 @@ use app_database::Database;
 use arc_swap::ArcSwapOption;
 use axum::{
     Router,
+    extract::FromRef,
     middleware::from_fn,
     routing::{delete, get, patch, post},
 };
+use axum_extra::extract::cookie::Key;
 use tower_http::catch_panic::CatchPanicLayer;
 use tracing::{debug, error, info};
 
@@ -35,6 +37,18 @@ impl AppState {
     }
 }
 
+impl FromRef<AppState> for Key {
+    fn from_ref(state: &AppState) -> Self {
+        state.session_key.cookie_key()
+    }
+}
+
+impl FromRef<AppState> for stream::LiveBus {
+    fn from_ref(state: &AppState) -> Self {
+        state.bus.clone()
+    }
+}
+
 pub async fn run(
     config: AdminHttpConfig,
     central: Arc<ArcSwapOption<CentralClient>>,
@@ -57,7 +71,7 @@ pub async fn run(
         Ok(l) => l,
         Err(e) => {
             error!(?e, addr = %config.bind_addr(), "Failed to bind admin HTTP server");
-            return Err(e.into());
+            return Err(super::ComponentError::Bind(e));
         }
     };
     info!(addr = %config.bind_addr(), "Admin HTTP server listening");
@@ -66,7 +80,7 @@ pub async fn run(
         .await
         .map_err(|e| {
             error!(?e, "Admin HTTP server failed");
-            super::ComponentError::from(e)
+            super::ComponentError::Serve(e)
         })?;
 
     debug!("Admin HTTP server exited");
@@ -95,7 +109,7 @@ fn api_router() -> Router<AppState> {
         .route("/requests/counts", get(routes::list_counts))
         .route(
             "/requests/{id}",
-            get(routes::get_request).delete(routes::remove_request),
+            get(routes::request).delete(routes::remove_request),
         )
         .route("/requests/{id}/retry", post(routes::retry_request))
         .route("/requests/{id}/cancel", post(routes::cancel_request))

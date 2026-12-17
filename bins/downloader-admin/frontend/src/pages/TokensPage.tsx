@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { type ColumnDef } from "@tanstack/react-table";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, type AuthedFullInfo } from "@/lib/api";
+import { useMutation, useQuery } from "@tanstack/react-query";
+import type { AuthedFullInfo } from "@/lib/api";
+import { authedMutations, authedQueries } from "@/lib/queries/authed";
 import { useAuthStore } from "@/stores/auth-store";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -46,41 +47,26 @@ const columns: ColumnDef<AuthedFullInfo>[] = [
 ];
 
 export function TokensPage() {
-  const qc = useQueryClient();
   const readonly = useAuthStore((s) => s.me?.readonly ?? false);
-  const list = useQuery({
-    queryKey: ["authed"],
-    queryFn: () => api.listAuthed(),
-  });
+  const list = useQuery(authedQueries.list());
 
   const [name, setName] = useState("");
   const [role, setRole] = useState<"worker" | "bot" | "admin">("worker");
   const [created, setCreated] = useState<string | null>(null);
 
   const create = useMutation({
-    mutationFn: () =>
-      api.createAuthed({ name, for: role, readonly: false }),
+    ...authedMutations.create(),
     onSuccess: (info) => {
       setCreated(info.token);
       setName("");
-      qc.invalidateQueries({ queryKey: ["authed"] });
     },
   });
-  const revoke = useMutation({
-    mutationFn: (id: string) => api.revokeAuthed(id),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["authed"] }),
-  });
+  const revoke = useMutation(authedMutations.revoke());
   const rotate = useMutation({
-    mutationFn: (id: string) => api.rotateAuthed(id),
-    onSuccess: (res) => {
-      setCreated(res.token);
-      qc.invalidateQueries({ queryKey: ["authed"] });
-    },
+    ...authedMutations.rotate(),
+    onSuccess: (res) => setCreated(res.token),
   });
-  const remove = useMutation({
-    mutationFn: (id: string) => api.removeAuthed(id),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["authed"] }),
-  });
+  const remove = useMutation(authedMutations.remove());
 
   function actionsCell(row: AuthedFullInfo) {
     const expired =
@@ -160,7 +146,7 @@ export function TokensPage() {
             className="flex flex-wrap items-end gap-2"
             onSubmit={(e) => {
               e.preventDefault();
-              if (name.trim()) create.mutate();
+              if (name.trim()) create.mutate({ name, for: role, readonly: false });
             }}
           >
             <label className="space-y-1">

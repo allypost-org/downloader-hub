@@ -34,7 +34,7 @@ pub async fn run(config: DiscordConfig, rpc: Arc<RpcClient>) -> CmdResult {
     debug!(?intents, "Discord bot intents");
 
     let mut client = Client::builder(config.bot.bot_token, intents)
-        .event_handler(bot::Handler::new(bot::HandlerConfig {
+        .event_handler(bot::EventRouter::new(bot::EventRouterConfig {
             about_text: config.bot.about.clone().unwrap_or_else(|| {
                 let mut paragraphs = vec![
                     "This bot is a part of the [Downloader Hub project](https://github.com/allynet/downloader-hub/). It's a bot that helps you download your memes".to_string(),
@@ -58,7 +58,8 @@ pub async fn run(config: DiscordConfig, rpc: Arc<RpcClient>) -> CmdResult {
             broadcaster: broadcaster.clone(),
             rpc: Arc::clone(&rpc),
         }))
-        .await?;
+        .await
+        .map_err(Box::new)?;
 
     let discord_bot = Arc::new(DiscordBot::new(client.http.clone(), bot_config.clone()));
     client
@@ -83,7 +84,7 @@ pub async fn run(config: DiscordConfig, rpc: Arc<RpcClient>) -> CmdResult {
 
     if let Err(e) = client.start_autosharded().await {
         error!(?e, "Failed to start discord bot");
-        return Err(e.into());
+        return Err(Box::new(e).into());
     }
 
     info!("Discord bot exited gracefully");

@@ -1,6 +1,7 @@
 import { useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, type LogSettings } from "@/lib/api";
+import { useMutation, useQuery } from "@tanstack/react-query";
+import type { LogSettings } from "@/lib/api";
+import { logSettingsMutations, logSettingsQueries } from "@/lib/queries/logSettings";
 import { useAuthStore } from "@/stores/auth-store";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -15,19 +16,20 @@ const LABELS = {
 } as const;
 
 function SettingsCard({ settings }: { settings: LogSettings }) {
-  const queryClient = useQueryClient();
   const readonly = useAuthStore((state) => state.me?.readonly ?? true);
   const [consoleFilter, setConsoleFilter] = useState(settings.console ?? "");
   const [fileFilter, setFileFilter] = useState(settings.file ?? "");
-  const mutation = useMutation({
-    mutationFn: () =>
-      api.setLogSettings(settings.scope, {
+  const mutation = useMutation(logSettingsMutations.set());
+
+  function save() {
+    mutation.mutate({
+      scope: settings.scope,
+      body: {
         console: consoleFilter.trim() || null,
         file: fileFilter.trim() || null,
-      }),
-    onSuccess: () =>
-      queryClient.invalidateQueries({ queryKey: ["log-settings"] }),
-  });
+      },
+    });
+  }
 
   return (
     <Card>
@@ -70,7 +72,7 @@ function SettingsCard({ settings }: { settings: LogSettings }) {
             type="button"
             size="sm"
             disabled={readonly || mutation.isPending}
-            onClick={() => mutation.mutate()}
+            onClick={save}
           >
             {mutation.isPending ? "Saving..." : "Save"}
           </Button>
@@ -81,10 +83,7 @@ function SettingsCard({ settings }: { settings: LogSettings }) {
 }
 
 export function LoggingPage() {
-  const settings = useQuery({
-    queryKey: ["log-settings"],
-    queryFn: api.listLogSettings,
-  });
+  const settings = useQuery(logSettingsQueries.list());
 
   return (
     <div className="space-y-6">

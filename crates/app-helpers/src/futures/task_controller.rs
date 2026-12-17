@@ -15,6 +15,7 @@ use tokio::{
 /// Cancellation is abrupt: spawned futures are dropped at their next `.await`, so they cannot
 /// perform custom asynchronous cleanup. Where graceful shutdown of child futures is required,
 /// pass a shutdown signal down and incorporate it into normal program flow instead.
+#[derive(Debug)]
 pub struct TaskController {
     timeout: Option<Instant>,
     cancel_sender: Sender<()>,

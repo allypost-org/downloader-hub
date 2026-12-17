@@ -1,14 +1,19 @@
 import { useMemo, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { type ColumnDef } from "@tanstack/react-table";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import {
-  api,
   type AccountPlaceInfo,
+  type AccountPlacePatchBody,
   type AccountRef,
   type AccountUserInfo,
+  type AccountUserPatchBody,
   type RestrictionInfo,
 } from "@/lib/api";
+import { accountMutations, accountQueries } from "@/lib/queries/accounts";
+import { requestMutations } from "@/lib/queries/requests";
+import { restrictionMutations, restrictionQueries } from "@/lib/queries/restrictions";
+import { formatTime } from "@/lib/utils";
 import { useAuthStore } from "@/stores/auth-store";
 import {
   appliesToAccount,
@@ -66,12 +71,6 @@ function requestsFilterHref(target: RequestsTarget): string {
   return `/requests?${params.toString()}`;
 }
 
-function formatTime(ms: string | number): string {
-  const n = typeof ms === "string" ? Number(ms) : ms;
-  if (!Number.isFinite(n) || n <= 0) return "\u2014";
-  return new Date(n).toLocaleString();
-}
-
 function Field({
   label,
   children,
@@ -94,7 +93,6 @@ function AccountUserFields({
   user: AccountUserInfo;
   onSaved: () => void;
 }) {
-  const qc = useQueryClient();
   const readonly = useAuthStore((s) => s.me?.readonly ?? false);
   const [username, setUsername] = useState(user.username ?? "");
   const [displayName, setDisplayName] = useState(user.displayName ?? "");
@@ -103,22 +101,20 @@ function AccountUserFields({
   );
 
   const mutation = useMutation({
-    mutationFn: () => {
-      const body: Record<string, string | boolean | null> = {};
-      const u = username.trim() || null;
-      const d = displayName.trim() || null;
-      const b = isBot === "" ? null : isBot === "true";
-      if (u !== user.username) body.username = u;
-      if (d !== user.displayName) body.displayName = d;
-      if (b !== user.isBot) body.isBot = b;
-      return api.updateAccountUser(user.id, body);
-    },
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["accounts"] });
-      void qc.invalidateQueries({ queryKey: ["account-names"] });
-      onSaved();
-    },
+    ...accountMutations.updateUser(),
+    onSuccess: onSaved,
   });
+
+  function save() {
+    const body: AccountUserPatchBody = {};
+    const u = username.trim() || null;
+    const d = displayName.trim() || null;
+    const b = isBot === "" ? null : isBot === "true";
+    if (u !== user.username) body.username = u;
+    if (d !== user.displayName) body.displayName = d;
+    if (b !== user.isBot) body.isBot = b;
+    mutation.mutate({ id: user.id, body });
+  }
 
   return (
     <div className="space-y-3">
@@ -159,7 +155,7 @@ function AccountUserFields({
       <Button
         size="sm"
         disabled={readonly || mutation.isPending}
-        onClick={() => mutation.mutate()}
+        onClick={save}
       >
         {mutation.isPending ? "Saving\u2026" : "Save account"}
       </Button>
@@ -177,7 +173,6 @@ function AccountPlaceFields({
   place: AccountPlaceInfo;
   onSaved: () => void;
 }) {
-  const qc = useQueryClient();
   const readonly = useAuthStore((s) => s.me?.readonly ?? false);
   const [kind, setKind] = useState(place.kind ?? "");
   const [name, setName] = useState(place.name ?? "");
@@ -187,24 +182,22 @@ function AccountPlaceFields({
   );
 
   const mutation = useMutation({
-    mutationFn: () => {
-      const body: Record<string, string | null> = {};
-      const k = kind.trim() || null;
-      const n = name.trim() || null;
-      const u = username.trim() || null;
-      const p = parentPlatformId.trim() || null;
-      if (k !== place.kind) body.kind = k;
-      if (n !== place.name) body.name = n;
-      if (u !== place.username) body.username = u;
-      if (p !== place.parentPlatformId) body.parentPlatformId = p;
-      return api.updateAccountPlace(place.id, body);
-    },
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["accounts"] });
-      void qc.invalidateQueries({ queryKey: ["account-names"] });
-      onSaved();
-    },
+    ...accountMutations.updatePlace(),
+    onSuccess: onSaved,
   });
+
+  function save() {
+    const body: AccountPlacePatchBody = {};
+    const k = kind.trim() || null;
+    const n = name.trim() || null;
+    const u = username.trim() || null;
+    const p = parentPlatformId.trim() || null;
+    if (k !== place.kind) body.kind = k;
+    if (n !== place.name) body.name = n;
+    if (u !== place.username) body.username = u;
+    if (p !== place.parentPlatformId) body.parentPlatformId = p;
+    mutation.mutate({ id: place.id, body });
+  }
 
   return (
     <div className="space-y-3">
@@ -248,7 +241,7 @@ function AccountPlaceFields({
       <Button
         size="sm"
         disabled={readonly || mutation.isPending}
-        onClick={() => mutation.mutate()}
+        onClick={save}
       >
         {mutation.isPending ? "Saving\u2026" : "Save account"}
       </Button>
@@ -275,18 +268,11 @@ function AccountRestrictions({
   users?: AccountUserInfo[];
   places?: AccountPlaceInfo[];
 }) {
-  const qc = useQueryClient();
   const readonly = useAuthStore((s) => s.me?.readonly ?? false);
   const [editingId, setEditingId] = useState<string | null>(null);
 
-  const bans = useQuery({
-    queryKey: ["restrictions", "ban"],
-    queryFn: () => api.listRestrictions("ban"),
-  });
-  const limits = useQuery({
-    queryKey: ["restrictions", "limit"],
-    queryFn: () => api.listRestrictions("limit"),
-  });
+  const bans = useQuery(restrictionQueries.list("ban"));
+  const limits = useQuery(restrictionQueries.list("limit"));
 
   const applicable = useMemo(() => {
     const all = [...(bans.data ?? []), ...(limits.data ?? [])];
@@ -295,10 +281,11 @@ function AccountRestrictions({
       .sort((a, b) => (a.rule.Type === b.rule.Type ? 0 : a.rule.Type === "ban" ? -1 : 1));
   }, [bans.data, limits.data, kind, ref_]);
 
-  const remove = useMutation({
-    mutationFn: (id: string) => api.removeRestriction(id),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ["restrictions"] }),
-  });
+  const remove = useMutation(restrictionMutations.remove());
+
+  const editingRow = editingId
+    ? applicable.find((r) => r.id === editingId)
+    : undefined;
 
   return (
     <div className="space-y-3">
@@ -369,18 +356,13 @@ function AccountRestrictions({
         </ul>
       )}
 
-      {editingId &&
-        applicable.some((r) => r.id === editingId) &&
-        (() => {
-          const row = applicable.find((r) => r.id === editingId)!;
-          return (
-            <EditRestrictionInline
-              key={row.id}
-              row={row}
-              onDone={() => setEditingId(null)}
-            />
-          );
-        })()}
+      {editingRow && (
+        <EditRestrictionInline
+          key={editingRow.id}
+          row={editingRow}
+          onDone={() => setEditingId(null)}
+        />
+      )}
 
       <AddRestrictionScoped kind={kind} ref_={ref_} users={users} places={places} />
     </div>
@@ -394,7 +376,6 @@ function EditRestrictionInline({
   row: RestrictionInfo;
   onDone: () => void;
 }) {
-  const qc = useQueryClient();
   const readonly = useAuthStore((s) => s.me?.readonly ?? false);
   const [f, setF] = useState<RuleFormState>(() =>
     ruleFormFromRestriction(row),
@@ -404,23 +385,23 @@ function EditRestrictionInline({
     setF((prev) => ({ ...prev, ...patch }));
 
   const save = useMutation({
-    mutationFn: () => {
-      const { rule, error: err } = buildRule(f);
-      if (!rule) throw new Error(err);
-      const body = {
-        user: row.user ?? undefined,
-        place: row.place ?? undefined,
-        rule,
-      };
-      return api.updateRestriction(row.id, body);
-    },
+    ...restrictionMutations.update(),
     onMutate: () => setError(null),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["restrictions"] });
-      onDone();
-    },
+    onSuccess: onDone,
     onError: (e: Error) => setError(e.message),
   });
+
+  function submit() {
+    const { rule, error: err } = buildRule(f);
+    if (!rule) {
+      setError(err);
+      return;
+    }
+    save.mutate({
+      id: row.id,
+      body: { user: row.user ?? undefined, place: row.place ?? undefined, rule },
+    });
+  }
 
   return (
     <div className="space-y-3 rounded-md border p-3">
@@ -432,7 +413,7 @@ function EditRestrictionInline({
       <Button
         size="sm"
         disabled={readonly || save.isPending}
-        onClick={() => save.mutate()}
+        onClick={submit}
       >
         {save.isPending ? "Saving\u2026" : "Save rule"}
       </Button>
@@ -451,7 +432,6 @@ function AddRestrictionScoped({
   users?: AccountUserInfo[];
   places?: AccountPlaceInfo[];
 }) {
-  const qc = useQueryClient();
   const readonly = useAuthStore((s) => s.me?.readonly ?? false);
   const [open, setOpen] = useState(false);
   const [f, setF] = useState<RuleFormState>(() => emptyRuleForm());
@@ -465,24 +445,28 @@ function AddRestrictionScoped({
     setF((prev) => ({ ...prev, ...patch }));
 
   const create = useMutation({
-    mutationFn: () => {
-      const { rule, error: err } = buildRule(f);
-      if (!rule) throw new Error(err);
-      const other = otherId.trim()
-        ? { platform: otherPlatform, id: otherId.trim() }
-        : undefined;
-      const user = kind === "user" ? ref_ : other;
-      const place = kind === "place" ? ref_ : other;
-      return api.createRestriction({ user, place, rule });
-    },
+    ...restrictionMutations.create(),
     onMutate: () => setError(null),
     onSuccess: () => {
       setF(emptyRuleForm(f.ruleType));
       setOtherId("");
-      void qc.invalidateQueries({ queryKey: ["restrictions"] });
     },
     onError: (e: Error) => setError(e.message),
   });
+
+  function submit() {
+    const { rule, error: err } = buildRule(f);
+    if (!rule) {
+      setError(err);
+      return;
+    }
+    const other = otherId.trim()
+      ? { platform: otherPlatform, id: otherId.trim() }
+      : undefined;
+    const user = kind === "user" ? ref_ : other;
+    const place = kind === "place" ? ref_ : other;
+    create.mutate({ user, place, rule });
+  }
 
   return (
     <div className="space-y-3 rounded-md border border-dashed p-3">
@@ -544,7 +528,7 @@ function AddRestrictionScoped({
           <Button
             size="sm"
             disabled={readonly || create.isPending}
-            onClick={() => create.mutate()}
+            onClick={submit}
           >
             {create.isPending ? "Creating\u2026" : "Add"}
           </Button>
@@ -563,49 +547,30 @@ export function AccountsPage() {
   const [requestsTarget, setRequestsTarget] = useState<RequestsTarget | null>(
     null,
   );
-  const qc = useQueryClient();
   const navigate = useNavigate();
   const readonly = useAuthStore((s) => s.me?.readonly ?? false);
 
   const users = useQuery({
-    queryKey: ["accounts", "users"],
-    queryFn: () => api.listAccountUsers(),
+    ...accountQueries.users(),
     refetchInterval: 30_000,
   });
   const places = useQuery({
-    queryKey: ["accounts", "places"],
-    queryFn: () => api.listAccountPlaces(),
+    ...accountQueries.places(),
     refetchInterval: 30_000,
   });
 
-  const backfill = useMutation({
-    mutationFn: () => api.backfillOrderedRefs(),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["requests"] });
-    },
-  });
+  const backfill = useMutation(requestMutations.backfillOrderedRefs());
 
   const refreshStale = useMutation({
-    mutationFn: () => api.refreshStaleAccounts(),
+    ...accountMutations.refreshStale(),
     onSuccess: (res) => {
-      void qc.invalidateQueries({ queryKey: ["requests"] });
       window.alert(`Enqueued ${res.enqueued} account refresh request(s).`);
     },
   });
 
-  const refreshUser = useMutation({
-    mutationFn: (id: string) => api.refreshAccountUser(id),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["requests"] });
-    },
-  });
+  const refreshUser = useMutation(accountMutations.refreshUser());
 
-  const refreshPlace = useMutation({
-    mutationFn: (id: string) => api.refreshAccountPlace(id),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["requests"] });
-    },
-  });
+  const refreshPlace = useMutation(accountMutations.refreshPlace());
 
   const userColumns: ColumnDef<AccountUserInfo>[] = [
     {

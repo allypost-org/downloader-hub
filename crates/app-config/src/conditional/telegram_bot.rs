@@ -19,6 +19,7 @@ pub struct TelegramBotConfig {
     ///
     /// See API docs for more info: <https://core.telegram.org/bots/features#botfather>
     #[arg(long = "telegram-bot-token", value_name = "BOT_TOKEN", env = "DOWNLOADER_HUB_TELEGRAM_BOT_TOKEN", value_hint = ValueHint::Other)]
+    #[debug("[redacted]")]
     pub bot_token: String,
 
     /// The Telegram user ID of the owner of the bot.

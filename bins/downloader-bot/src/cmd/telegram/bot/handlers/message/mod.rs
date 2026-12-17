@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use app_peer_comms::message::v1::{
-    central::create_result::CreateResult,
+    central::results::create_result::{CreateResult, CreateResultBanned},
     common::{
         file::{FileReference, FileUrl},
         request_info::RequestInfo,
@@ -24,7 +24,7 @@ use crate::{
     peering::rpc::RpcClient,
 };
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 pub async fn handle_message(
     tg: &Arc<TelegramBot>,
     rpc: &Arc<RpcClient>,
@@ -54,19 +54,19 @@ pub async fn handle_message(
 
     status_message.update_message("Processing message...").await;
 
-    let (place_snapshot, place_ref) = helpers::account::place_from_chat(&msg.chat);
+    let place_snapshot = helpers::account::place_from_chat(&msg.chat);
     let user_snapshot = helpers::account::user_from_message(msg);
     {
         let mut users = Vec::new();
-        let places = vec![place_snapshot.clone()];
-        if let Some((user, _)) = &user_snapshot {
-            users.push(user.clone());
+        let places = vec![place_snapshot.place.clone()];
+        if let Some(user) = &user_snapshot {
+            users.push(user.user.clone());
         }
         if let Err(e) = rpc.accounts_upsert(users, places).await {
             warn!(?e, "failed to upsert account metadata");
         }
     }
-    let user_ref = user_snapshot.map(|(_, r)| r);
+    let user_ref = user_snapshot.map(|user| user.reference);
 
     let mut added_some = false;
     for (i, file_url) in file_urls.into_iter().enumerate() {
@@ -78,26 +78,26 @@ pub async fn handle_message(
         let result = match rpc
             .work_request_create(
                 RequestInfo::DownloadAndFix({
-                    let file_url: FileUrl = file_url.into();
+                    let file_url = FileUrl::from(file_url);
 
                     FileReference::url(file_url.with_max_filesize(Some(max_filesize)))
                 }),
                 url_status_message.to_metadata(),
                 Some(format!("tg-{}-{}-{}", msg.chat.id, msg.id, i)),
                 user_ref.clone(),
-                Some(place_ref.clone()),
+                Some(place_snapshot.reference.clone()),
             )
             .await
         {
             Ok(CreateResult::Ok(result)) => result,
-            Ok(CreateResult::Banned { reason }) => {
+            Ok(CreateResult::Banned(CreateResultBanned { reason })) => {
                 url_status_message.delete_message().await;
                 status_message
                     .update_message(&format!("You are banned: {reason}"))
                     .await;
                 return Ok(());
             }
-            Ok(res @ CreateResult::RateLimited { .. }) => {
+            Ok(res @ CreateResult::RateLimited(_)) => {
                 let msg = res
                     .rate_limit_message()
                     .unwrap_or_else(|| "Rate limit exceeded. Try again later.".to_string());
@@ -162,10 +162,14 @@ pub fn urls_in_message(msg: &TelegramMessage) -> Vec<Url> {
 
     entities
         .iter()
-        .filter_map(|x| match x.kind() {
-            MessageEntityKind::Url => Url::parse(x.text()).ok(),
-            MessageEntityKind::TextLink { url } => Some(url.clone()),
-            _ => None,
+        .filter_map(|x| {
+            if let MessageEntityKind::TextLink { url } = x.kind() {
+                return Some(url.clone());
+            }
+            if x.kind() == &MessageEntityKind::Url {
+                return Url::parse(x.text()).ok();
+            }
+            None
         })
         .collect()
 }

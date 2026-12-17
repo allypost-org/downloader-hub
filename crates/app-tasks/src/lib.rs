@@ -4,6 +4,7 @@ pub(crate) mod cron;
 
 use app_config::common;
 
+#[derive(Debug)]
 pub struct TaskRunner;
 
 impl TaskRunner {

@@ -14,11 +14,8 @@ pub struct UrlWithMeta {
     method: Method,
 }
 impl UrlWithMeta {
-    #[must_use]
-    pub fn from_url_str(url: &str) -> Self {
-        let url = Url::parse(url).unwrap_or_else(|_| panic!("Failed to parse URL: {:?}", url));
-
-        Self::from_url(url)
+    pub fn from_url_str(url: &str) -> Result<Self, url::ParseError> {
+        Ok(Self::from_url(Url::parse(url)?))
     }
 
     #[must_use]
@@ -37,7 +34,7 @@ impl UrlWithMeta {
     }
 
     #[must_use]
-    #[allow(clippy::needless_pass_by_value)]
+    #[expect(clippy::needless_pass_by_value)]
     pub fn with_header<K, V>(mut self, key: K, value: V) -> Self
     where
         K: IntoHeaderName,
@@ -75,21 +72,6 @@ impl UrlWithMeta {
     }
 }
 
-impl From<&str> for UrlWithMeta {
-    fn from(url: &str) -> Self {
-        Self::from_url_str(url)
-    }
-}
-impl From<String> for UrlWithMeta {
-    fn from(url: String) -> Self {
-        Self::from_url_str(&url)
-    }
-}
-impl From<&String> for UrlWithMeta {
-    fn from(url: &String) -> Self {
-        Self::from_url_str(url)
-    }
-}
 impl From<Url> for UrlWithMeta {
     fn from(url: Url) -> Self {
         Self::from_url(url)

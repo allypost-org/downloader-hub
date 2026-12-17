@@ -1,0 +1,5 @@
+% Extract named fields into a separate struct and use that struct as the enum variant's payload.
+symbol(Variant, "variant", _),
+rust:field(Variant, 0, Field, _),
+Field != "0",
+defined_at(Variant, File, Line)

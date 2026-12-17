@@ -6,7 +6,7 @@ use std::{
 use resolve_path::PathResolveExt;
 use serde::{Deserialize, Serialize};
 
-use super::FixerError;
+use super::{FixerError, PathCanonicalizeFailed, PathResolveFailed};
 
 pub type FixerOptions = HashMap<String, serde_json::Value>;
 
@@ -40,13 +40,18 @@ impl FixRequest {
     }
 
     pub fn resolve_path(mut self) -> Result<Self, FixerError> {
-        let p = self
-            .file_path
-            .try_resolve()
-            .map_err(|e| FixerError::FailedToResolvePath(self.file_path.clone(), e))?;
-        let p = p
-            .canonicalize()
-            .map_err(|e| FixerError::FailedToCanonicalizePath(p.to_path_buf(), e))?;
+        let p = self.file_path.try_resolve().map_err(|e| {
+            FixerError::FailedToResolvePath(PathResolveFailed {
+                path: self.file_path.clone(),
+                source: e,
+            })
+        })?;
+        let p = p.canonicalize().map_err(|e| {
+            FixerError::FailedToCanonicalizePath(PathCanonicalizeFailed {
+                path: p.to_path_buf(),
+                source: e,
+            })
+        })?;
 
         self.file_path = p;
         Ok(self)
@@ -84,12 +89,6 @@ impl From<PathBuf> for FixRequest {
 impl From<&Path> for FixRequest {
     fn from(file_path: &Path) -> Self {
         file_path.to_path_buf().into()
-    }
-}
-
-impl From<&PathBuf> for FixRequest {
-    fn from(file_path: &PathBuf) -> Self {
-        file_path.clone().into()
     }
 }
 

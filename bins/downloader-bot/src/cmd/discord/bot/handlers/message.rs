@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use app_helpers::ip::url_resolves_to_valid_ip;
 use app_peer_comms::message::v1::{
-    central::create_result::CreateResult,
+    central::results::create_result::{CreateResult, CreateResultBanned},
     common::{
         file::{FileReference, FileUrl},
         request_info::RequestInfo,
@@ -18,16 +18,19 @@ use tracing::{info, warn};
 use url::Url;
 
 use crate::{
-    cmd::discord::bot::{
-        discord_bot::DiscordBot,
-        handlers::delivery::start_request_task,
-        helpers::{account, status_message::StatusMessage},
+    cmd::{
+        _common::accounts::MessageAccounts,
+        discord::bot::{
+            discord_bot::DiscordBot,
+            handlers::delivery::start_request_task,
+            helpers::{account, status_message::StatusMessage},
+        },
     },
     peering::rpc::RpcClient,
 };
 
 #[tracing::instrument(name = "discord-download", skip(ctx, msg, bot, rpc, urls))]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 pub async fn handle_download_request(
     ctx: &Context,
     msg: &Message,
@@ -54,17 +57,21 @@ pub async fn handle_download_request(
 
     status_message.update_message("Processing message...").await;
 
-    let (user_snapshot, places, place_ref) = account::from_message(msg, &ctx.cache);
+    let MessageAccounts {
+        user: user_snapshot,
+        places,
+        reference: place_ref,
+    } = account::from_message(msg, &ctx.cache);
     {
         let mut users = Vec::new();
-        if let Some((user, _)) = &user_snapshot {
-            users.push(user.clone());
+        if let Some(user) = &user_snapshot {
+            users.push(user.user.clone());
         }
         if let Err(e) = rpc.accounts_upsert(users, places).await {
             warn!(?e, "failed to upsert account metadata");
         }
     }
-    let user_ref = user_snapshot.map(|(_, r)| r);
+    let user_ref = user_snapshot.map(|user| user.reference);
 
     let mut added_some = false;
 
@@ -94,7 +101,7 @@ pub async fn handle_download_request(
             }
         }
 
-        let file_url: FileUrl = url.into();
+        let file_url = FileUrl::from(url);
         let file_url = file_url.with_max_filesize(Some(max_filesize));
         let file_ref = FileReference::url(file_url);
 
@@ -109,14 +116,14 @@ pub async fn handle_download_request(
             .await
         {
             Ok(CreateResult::Ok(result)) => result,
-            Ok(CreateResult::Banned { reason }) => {
+            Ok(CreateResult::Banned(CreateResultBanned { reason })) => {
                 url_status_message.delete_message().await;
                 status_message
                     .update_message(&format!("You are banned: {reason}"))
                     .await;
                 return;
             }
-            Ok(res @ CreateResult::RateLimited { .. }) => {
+            Ok(res @ CreateResult::RateLimited(_)) => {
                 let msg = res
                     .rate_limit_message()
                     .unwrap_or_else(|| "Rate limit exceeded. Try again later.".to_string());
@@ -188,11 +195,11 @@ async fn effective_max_filesize(ctx: &Context, bot: &DiscordBot, msg: &Message) 
 }
 
 pub fn urls_in_message(msg: &Message) -> Vec<Url> {
-    let mut urls: Vec<Url> = LinkFinder::new()
+    let mut urls = LinkFinder::new()
         .links(&msg.content)
         .filter(|l| matches!(l.kind(), LinkKind::Url))
         .filter_map(|l| Url::parse(l.as_str()).ok())
-        .collect();
+        .collect::<Vec<_>>();
 
     urls.extend(
         msg.attachments

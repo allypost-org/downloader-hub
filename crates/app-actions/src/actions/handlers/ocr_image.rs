@@ -1,6 +1,6 @@
 use std::{collections::HashSet, fmt::Write};
 
-use app_helpers::file_type::{infer_file_type, mime};
+use app_helpers::fs::file_type::{infer_file_type, mime};
 use app_requests::{
     Client,
     reqwest::{Body, multipart},
@@ -12,7 +12,7 @@ use tracing::trace;
 
 use crate::{
     ActionCtx,
-    actions::{Action, ActionError, ActionRequest, ActionResult},
+    actions::{Action, ActionError, ActionRequest, ActionResult, OcrImageError},
 };
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -45,14 +45,13 @@ impl Action for OcrImage {
 
         let file_mime = match file_mime {
             Ok(Ok(x)) => x,
-            _ => return false,
+            Ok(Err(_)) | Err(_) => return false,
         };
 
         matches!(file_mime.type_(), mime::IMAGE)
             && matches!(file_mime.subtype().as_str(), "png" | "jpeg" | "webp")
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn run(
         &self,
         ctx: &ActionCtx,
@@ -76,15 +75,13 @@ impl Action for OcrImage {
 
         trace!(?opts, "Running OCR action");
 
-        let client = Client::base().map_err(|e| {
-            ActionError::FailedAction(format!("Failed to create client: {e:?}").into())
-        })?;
+        let client = Client::base().map_err(OcrImageError::CreateClient)?;
 
         if opts.list_engines {
             let url = ctx
                 .endpoint
                 .ocr_api_url("endpoints")
-                .ok_or_else(|| ActionError::FailedAction("OCR API URL not set".into()))?;
+                .ok_or_else(|| OcrImageError::ApiUrlNotSet)?;
 
             trace!(url = ?url, "Listing OCR engines");
 
@@ -92,14 +89,10 @@ impl Action for OcrImage {
                 .get(url)
                 .send()
                 .await
-                .map_err(|e| {
-                    ActionError::FailedAction(format!("Failed to list OCR engines: {e:?}").into())
-                })?
+                .map_err(OcrImageError::ListEngines)?
                 .json::<Vec<OcrEndpoint>>()
                 .await
-                .map_err(|e| {
-                    ActionError::FailedAction(format!("Failed to parse OCR engines: {e:?}").into())
-                })?;
+                .map_err(OcrImageError::ParseEngines)?;
 
             let handlers = res
                 .into_iter()
@@ -120,30 +113,22 @@ impl Action for OcrImage {
         let engine = match opts.engine {
             Some(engine) => engine,
             None => {
-                return Err(ActionError::FailedAction(
-                    format!(
-                        "No OCR engine specified. Please specify one using the engine param (eg. \
-                         <code>/act {name} engine=ocrs</code>). You can see the available engines \
-                         using <code>/act {name} list-engines</code>.",
-                        name = self.name(),
-                    )
-                    .into(),
-                ));
+                return Err(OcrImageError::NoEngine(self.name()).into());
             }
         };
 
         let url = ctx
             .endpoint
             .ocr_api_url(format!("ocr/{}", engine).as_str())
-            .ok_or_else(|| ActionError::FailedAction("OCR API URL not set".into()))?;
+            .ok_or_else(|| OcrImageError::ApiUrlNotSet)?;
 
         trace!(url = ?url, "Running OCR");
 
         let form = {
             let file = {
-                let file = File::open(&request.file_path).await.map_err(|e| {
-                    ActionError::FailedAction(format!("Failed to open file: {e:?}").into())
-                })?;
+                let file = File::open(&request.file_path)
+                    .await
+                    .map_err(OcrImageError::OpenFile)?;
 
                 let stream = FramedRead::new(file, BytesCodec::new());
 
@@ -166,9 +151,9 @@ impl Action for OcrImage {
                 };
 
                 if let Some(mime) = file_mime {
-                    file = file.mime_str(mime.as_ref()).map_err(|e| {
-                        ActionError::FailedAction(format!("Failed to set MIME type: {e:?}").into())
-                    })?;
+                    file = file
+                        .mime_str(mime.as_ref())
+                        .map_err(OcrImageError::MimeType)?;
                 }
 
                 file
@@ -184,12 +169,10 @@ impl Action for OcrImage {
             .multipart(form)
             .send()
             .await
-            .map_err(|e| ActionError::FailedAction(format!("Failed to run OCR: {e:?}").into()))?
+            .map_err(OcrImageError::Run)?
             .json::<OcrResponse>()
             .await
-            .map_err(|e| {
-                ActionError::FailedAction(format!("Failed to parse OCR response: {e:?}").into())
-            })?;
+            .map_err(OcrImageError::ParseResponse)?;
 
         let text = res
             .data

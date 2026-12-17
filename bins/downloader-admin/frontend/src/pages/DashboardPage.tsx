@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
-import { api, type RequestStatusType } from "@/lib/api";
+import type { RequestStatusType } from "@/lib/api";
+import { requestQueries } from "@/lib/queries/requests";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { StatusBadge } from "@/components/StatusBadge";
 
@@ -11,14 +12,12 @@ function toNumber(v: string | number): number {
 
 export function DashboardPage() {
   const counts = useQuery({
-    queryKey: ["request-counts"],
-    queryFn: () => api.requestCounts(),
+    ...requestQueries.counts(),
     refetchInterval: 10_000,
   });
 
   const recentFailed = useQuery({
-    queryKey: ["requests", "failed", "dashboard"],
-    queryFn: async () => (await api.listRequests("failed", { limit: 5 })).page,
+    ...requestQueries.recent("failed", 5),
     refetchInterval: 15_000,
   });
 

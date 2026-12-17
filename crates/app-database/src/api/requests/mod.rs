@@ -4,10 +4,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Database, DatabaseError, DatabaseRequest,
-    api::accounts::{place_ref_value, user_ref_value},
+    api::{
+        accounts::{place_ref_value, user_ref_value},
+        functions,
+        request::Query,
+    },
     entity::{
         accounts::{AccountPlaceRef, AccountUserRef, Platform},
-        requests::{file_reference::FileReference, request_info::RequestInfo},
+        authed::AuthedId,
+        requests::{DeliveryAttemptId, file_reference::FileReference, request_info::RequestInfo},
     },
     error::ResponseError,
 };
@@ -17,15 +22,21 @@ pub struct RequestIdResponse {
     #[serde(rename = "requestId")]
     pub id: Arc<str>,
 }
+
+#[derive(Debug)]
+pub struct RequestsAddOptions {
+    pub metadata: HashMap<String, String>,
+    pub idempotency_key: Option<String>,
+    pub ordered_by: Option<AccountUserRef>,
+    pub ordered_in: Option<AccountPlaceRef>,
+}
+
 impl Database {
     pub async fn requests_add<T>(
         &self,
-        requester_id: Arc<str>,
+        requester_id: AuthedId,
         info: T,
-        metadata: HashMap<String, String>,
-        idempotency_key: Option<String>,
-        ordered_by: Option<AccountUserRef>,
-        ordered_in: Option<AccountPlaceRef>,
+        options: RequestsAddOptions,
     ) -> Result<RequestIdResponse, DatabaseError>
     where
         T: Into<RequestInfo>,
@@ -38,12 +49,19 @@ impl Database {
             crate::entity::requests::request_info::WorkKind::Download => None,
         };
 
-        let mut req = DatabaseRequest::named("requests:add")
+        let RequestsAddOptions {
+            metadata,
+            idempotency_key,
+            ordered_by,
+            ordered_in,
+        } = options;
+
+        let mut req = DatabaseRequest::new(functions::requests::ADD)
             .with_arg(
                 "info",
                 serde_json::to_string(&info).map_err(DatabaseError::SerializeToString)?,
             )
-            .with_arg("requesterId", requester_id.as_ref())
+            .with_arg("requesterId", requester_id.as_str())
             .with_arg(
                 "metadata",
                 convex::Value::Object(metadata.into_iter().map(|(k, v)| (k, v.into())).collect()),
@@ -62,7 +80,7 @@ impl Database {
     }
 }
 
-#[derive(derive_more::Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestInfoResponse {
     #[serde(rename = "requestId", alias = "_id")]
@@ -104,52 +122,64 @@ pub struct RequestRefusal {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct InProgressStatus {
+    #[serde(with = "crate::helpers::serde::bigint")]
+    pub since: u64,
+    pub by: String,
+    pub message: Option<String>,
+    pub waiting_for_requester: Option<bool>,
+    pub files_data: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveringStatus {
+    #[serde(with = "crate::helpers::serde::bigint")]
+    pub since: u64,
+    #[serde(with = "crate::helpers::serde::bigint")]
+    pub worker_since: u64,
+    pub worker_by: String,
+    pub claimed_by: String,
+    pub delivery_attempt_id: String,
+    pub message: Option<String>,
+    pub files_data: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoneStatus {
+    #[serde(with = "crate::helpers::serde::bigint")]
+    pub at: u64,
+    pub by: String,
+    #[serde(default)]
+    pub delivered_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedStatus {
+    #[serde(with = "crate::helpers::serde::bigint")]
+    pub at: u64,
+    pub by: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 #[serde(tag = "Type")]
 pub enum RequestStatus {
     Pending,
-    #[serde(rename_all = "camelCase")]
-    InProgress {
-        #[serde(with = "crate::helpers::serde::bigint")]
-        since: u64,
-        by: String,
-        message: Option<String>,
-        waiting_for_requester: Option<bool>,
-        files_data: Option<String>,
-    },
-    #[serde(rename_all = "camelCase")]
-    Delivering {
-        #[serde(with = "crate::helpers::serde::bigint")]
-        since: u64,
-        #[serde(with = "crate::helpers::serde::bigint")]
-        worker_since: u64,
-        worker_by: String,
-        claimed_by: String,
-        delivery_attempt_id: String,
-        message: Option<String>,
-        files_data: Option<String>,
-    },
-    #[serde(rename_all = "camelCase")]
-    Done {
-        #[serde(with = "crate::helpers::serde::bigint")]
-        at: u64,
-        by: String,
-        #[serde(default)]
-        delivered_by: Option<String>,
-    },
-    #[serde(rename_all = "camelCase")]
-    Failed {
-        #[serde(with = "crate::helpers::serde::bigint")]
-        at: u64,
-        by: String,
-        reason: String,
-    },
+    InProgress(InProgressStatus),
+    Delivering(DeliveringStatus),
+    Done(DoneStatus),
+    Failed(FailedStatus),
 }
 
 impl Database {
     pub async fn requests_get_first_available(
         &self,
     ) -> Result<Option<RequestInfoResponse>, DatabaseError> {
-        DatabaseRequest::named("requests:getFirstAvailable")
+        DatabaseRequest::new(functions::requests::GET_FIRST_AVAILABLE)
             .query(self)
             .await
     }
@@ -160,7 +190,7 @@ impl Database {
         impl futures::stream::Stream<Item = Result<Option<RequestInfoResponse>, ResponseError>>,
         DatabaseError,
     > {
-        DatabaseRequest::named("requests:getFirstAvailable")
+        DatabaseRequest::new(functions::requests::GET_FIRST_AVAILABLE)
             .watch_query(self)
             .await
     }
@@ -173,7 +203,7 @@ impl Database {
         impl futures::stream::Stream<Item = Result<Arc<[RequestInfoResponse]>, ResponseError>>,
         DatabaseError,
     > {
-        DatabaseRequest::named("requests:getAllAvailable")
+        DatabaseRequest::new(functions::requests::GET_ALL_AVAILABLE)
             .watch_query(self)
             .await
     }
@@ -183,7 +213,7 @@ impl Database {
     pub async fn requests_get_all_available(
         &self,
     ) -> Result<Arc<[RequestInfoResponse]>, DatabaseError> {
-        DatabaseRequest::named("requests:getAllAvailable")
+        DatabaseRequest::new(functions::requests::GET_ALL_AVAILABLE)
             .query(self)
             .await
     }
@@ -192,7 +222,7 @@ impl Database {
         &self,
         platform: Platform,
     ) -> Result<Arc<[RequestInfoResponse]>, DatabaseError> {
-        DatabaseRequest::named("requests:getAvailableAccountRefresh")
+        DatabaseRequest::new(functions::requests::GET_AVAILABLE_ACCOUNT_REFRESH)
             .with_arg("platform", platform.as_str())
             .query(self)
             .await
@@ -204,7 +234,7 @@ impl Database {
         &self,
         request_id: Arc<str>,
     ) -> Result<Option<RequestInfoResponse>, DatabaseError> {
-        DatabaseRequest::named("requests:get")
+        DatabaseRequest::new(functions::requests::GET)
             .with_arg("requestId", request_id.as_ref())
             .query(self)
             .await
@@ -217,7 +247,7 @@ impl Database {
         impl futures::stream::Stream<Item = Result<Option<RequestInfoResponse>, ResponseError>>,
         DatabaseError,
     > {
-        DatabaseRequest::named("requests:get")
+        DatabaseRequest::new(functions::requests::GET)
             .with_arg("requestId", request_id.as_ref())
             .watch_query(self)
             .await
@@ -226,11 +256,11 @@ impl Database {
     pub async fn requests_get_mine_by_id(
         &self,
         request_id: Arc<str>,
-        requester_id: Arc<str>,
+        requester_id: AuthedId,
     ) -> Result<Option<RequestInfoResponse>, DatabaseError> {
-        DatabaseRequest::named("requests:getMineById")
+        DatabaseRequest::new(functions::requests::GET_MINE_BY_ID)
             .with_arg("requestId", request_id.as_ref())
-            .with_arg("requesterId", requester_id.as_ref())
+            .with_arg("requesterId", requester_id.as_str())
             .query(self)
             .await
     }
@@ -238,14 +268,14 @@ impl Database {
     pub async fn requests_watch_mine_by_id(
         &self,
         request_id: Arc<str>,
-        requester_id: Arc<str>,
+        requester_id: AuthedId,
     ) -> Result<
         impl futures::stream::Stream<Item = Result<Option<RequestInfoResponse>, ResponseError>>,
         DatabaseError,
     > {
-        DatabaseRequest::named("requests:getMineById")
+        DatabaseRequest::new(functions::requests::GET_MINE_BY_ID)
             .with_arg("requestId", request_id.as_ref())
-            .with_arg("requesterId", requester_id.as_ref())
+            .with_arg("requesterId", requester_id.as_str())
             .watch_query(self)
             .await
     }
@@ -257,7 +287,7 @@ impl Database {
         impl futures::stream::Stream<Item = Result<Arc<[RequestInfoResponse]>, ResponseError>>,
         DatabaseError,
     > {
-        DatabaseRequest::named("requests:getMineInProgress")
+        DatabaseRequest::new(functions::requests::GET_MINE_IN_PROGRESS)
             .with_arg("authedId", authed_id.as_ref())
             .watch_query(self)
             .await
@@ -277,11 +307,11 @@ impl Database {
     pub async fn requests_take(
         &self,
         request_id: Arc<str>,
-        taker_id: Arc<str>,
+        taker_id: AuthedId,
     ) -> Result<TakeResult, DatabaseError> {
-        DatabaseRequest::named("requests:take")
+        DatabaseRequest::new(functions::requests::TAKE)
             .with_arg("requestId", request_id.as_ref())
-            .with_arg("takerId", taker_id.as_ref())
+            .with_arg("takerId", taker_id.as_str())
             .mutate(self)
             .await
     }
@@ -299,11 +329,11 @@ impl Database {
     pub async fn requests_free(
         &self,
         request_id: Arc<str>,
-        taker_id: Arc<str>,
+        taker_id: AuthedId,
     ) -> Result<FreeResult, DatabaseError> {
-        DatabaseRequest::named("requests:free")
+        DatabaseRequest::new(functions::requests::FREE)
             .with_arg("requestId", request_id.as_ref())
-            .with_arg("takerId", taker_id.as_ref())
+            .with_arg("takerId", taker_id.as_str())
             .mutate(self)
             .await
     }
@@ -321,13 +351,13 @@ impl Database {
     pub async fn requests_refuse(
         &self,
         request_id: Arc<str>,
-        taker_id: Arc<str>,
+        taker_id: AuthedId,
         reason: &str,
         details: &[Arc<str>],
     ) -> Result<RefuseResult, DatabaseError> {
-        DatabaseRequest::named("requests:refuse")
+        DatabaseRequest::new(functions::requests::REFUSE)
             .with_arg("requestId", request_id.as_ref())
-            .with_arg("takerId", taker_id.as_ref())
+            .with_arg("takerId", taker_id.as_str())
             .with_arg("reason", reason)
             .with_arg(
                 "details",
@@ -355,11 +385,11 @@ impl Database {
     pub async fn requests_release(
         &self,
         request_id: Arc<str>,
-        taker_id: Arc<str>,
+        taker_id: AuthedId,
     ) -> Result<ReleaseResult, DatabaseError> {
-        DatabaseRequest::named("requests:release")
+        DatabaseRequest::new(functions::requests::RELEASE)
             .with_arg("requestId", request_id.as_ref())
-            .with_arg("takerId", taker_id.as_ref())
+            .with_arg("takerId", taker_id.as_str())
             .mutate(self)
             .await
     }
@@ -376,7 +406,7 @@ impl Database {
         &self,
         request_id: Arc<str>,
     ) -> Result<ClearRefusalsResult, DatabaseError> {
-        DatabaseRequest::named("requests:clearRefusals")
+        DatabaseRequest::new(functions::requests::CLEAR_REFUSALS)
             .with_arg("requestId", request_id.as_ref())
             .mutate(self)
             .await
@@ -395,12 +425,12 @@ impl Database {
     pub async fn requests_update_status_message(
         &self,
         request_id: Arc<str>,
-        authed_id: Arc<str>,
+        authed_id: AuthedId,
         message: &str,
     ) -> Result<UpdateStatusMessageResult, DatabaseError> {
-        DatabaseRequest::named("requests:updateStatusMessage")
+        DatabaseRequest::new(functions::requests::UPDATE_STATUS_MESSAGE)
             .with_arg("requestId", request_id.as_ref())
-            .with_arg("authedId", authed_id.as_ref())
+            .with_arg("authedId", authed_id.as_str())
             .with_arg("statusMessage", message)
             .mutate(self)
             .await
@@ -419,12 +449,12 @@ impl Database {
     pub async fn requests_add_errors(
         &self,
         request_id: Arc<str>,
-        authed_id: Arc<str>,
+        authed_id: AuthedId,
         errors: Vec<String>,
     ) -> Result<AddErrorsResult, DatabaseError> {
-        DatabaseRequest::named("requests:addErrors")
+        DatabaseRequest::new(functions::requests::ADD_ERRORS)
             .with_arg("requestId", request_id.as_ref())
-            .with_arg("authedId", authed_id.as_ref())
+            .with_arg("authedId", authed_id.as_str())
             .with_arg(
                 "errors",
                 errors
@@ -449,12 +479,12 @@ impl Database {
     pub async fn requests_move_to_waiting_for_requester(
         &self,
         request_id: Arc<str>,
-        authed_id: Arc<str>,
+        authed_id: AuthedId,
         files_data: Vec<FileReference>,
     ) -> Result<MoveToWaitingForRequesterResult, DatabaseError> {
-        DatabaseRequest::named("requests:moveToWaitingForRequester")
+        DatabaseRequest::new(functions::requests::MOVE_TO_WAITING_FOR_REQUESTER)
             .with_arg("requestId", request_id.as_ref())
-            .with_arg("authedId", authed_id.as_ref())
+            .with_arg("authedId", authed_id.as_str())
             .with_arg(
                 "filesData",
                 serde_json::to_string(&files_data).map_err(DatabaseError::SerializeToString)?,
@@ -471,21 +501,25 @@ pub enum FailResult {
     RequestNotInProgress,
     RequestNotTakenByYou,
     #[serde(rename_all = "camelCase")]
-    Ok {
-        requester_id: Arc<str>,
-        reason: String,
-    },
+    Ok(FailOk),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailOk {
+    pub requester_id: Arc<str>,
+    pub reason: String,
 }
 impl Database {
     pub async fn requests_fail(
         &self,
         request_id: Arc<str>,
-        taker_id: Arc<str>,
+        taker_id: AuthedId,
         reason: &str,
     ) -> Result<FailResult, DatabaseError> {
-        DatabaseRequest::named("requests:fail")
+        DatabaseRequest::new(functions::requests::FAIL)
             .with_arg("requestId", request_id.as_ref())
-            .with_arg("authedId", taker_id.as_ref())
+            .with_arg("authedId", taker_id.as_str())
             .with_arg("reason", reason)
             .mutate(self)
             .await
@@ -504,11 +538,11 @@ impl Database {
     pub async fn requests_finish(
         &self,
         request_id: Arc<str>,
-        requester_id: Arc<str>,
+        requester_id: AuthedId,
     ) -> Result<FinishResult, DatabaseError> {
-        DatabaseRequest::named("requests:finish")
+        DatabaseRequest::new(functions::requests::FINISH)
             .with_arg("requestId", request_id.as_ref())
-            .with_arg("requesterId", requester_id.as_ref())
+            .with_arg("requesterId", requester_id.as_str())
             .mutate(self)
             .await
     }
@@ -527,11 +561,11 @@ impl Database {
     pub async fn requests_complete_account_refresh(
         &self,
         request_id: Arc<str>,
-        taker_id: Arc<str>,
+        taker_id: AuthedId,
     ) -> Result<CompleteAccountRefreshResult, DatabaseError> {
-        DatabaseRequest::named("requests:completeAccountRefresh")
+        DatabaseRequest::new(functions::requests::COMPLETE_ACCOUNT_REFRESH)
             .with_arg("requestId", request_id.as_ref())
-            .with_arg("takerId", taker_id.as_ref())
+            .with_arg("takerId", taker_id.as_str())
             .mutate(self)
             .await
     }
@@ -545,21 +579,25 @@ pub enum AckDeliveryResult {
     NotWaitingForRequester,
     AlreadyDelivering,
     #[serde(rename_all = "camelCase")]
-    Claimed {
-        delivery_attempt_id: String,
-        #[serde(default)]
-        files_data: Option<String>,
-    },
+    Claimed(ClaimedDelivery),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimedDelivery {
+    pub delivery_attempt_id: String,
+    #[serde(default)]
+    pub files_data: Option<String>,
 }
 impl Database {
     pub async fn requests_ack_delivery(
         &self,
         request_id: Arc<str>,
-        requester_id: Arc<str>,
+        requester_id: AuthedId,
     ) -> Result<AckDeliveryResult, DatabaseError> {
-        DatabaseRequest::named("requests:ackDelivery")
+        DatabaseRequest::new(functions::requests::ACK_DELIVERY)
             .with_arg("requestId", request_id.as_ref())
-            .with_arg("requesterId", requester_id.as_ref())
+            .with_arg("requesterId", requester_id.as_str())
             .mutate(self)
             .await
     }
@@ -578,13 +616,13 @@ impl Database {
     pub async fn requests_finish_delivery(
         &self,
         request_id: Arc<str>,
-        requester_id: Arc<str>,
-        delivery_attempt_id: Arc<str>,
+        requester_id: AuthedId,
+        delivery_attempt_id: DeliveryAttemptId,
     ) -> Result<FinishDeliveryResult, DatabaseError> {
-        DatabaseRequest::named("requests:finishDelivery")
+        DatabaseRequest::new(functions::requests::FINISH_DELIVERY)
             .with_arg("requestId", request_id.as_ref())
-            .with_arg("requesterId", requester_id.as_ref())
-            .with_arg("deliveryAttemptId", delivery_attempt_id.as_ref())
+            .with_arg("requesterId", requester_id.as_str())
+            .with_arg("deliveryAttemptId", delivery_attempt_id.as_str())
             .mutate(self)
             .await
     }
@@ -603,14 +641,14 @@ impl Database {
     pub async fn requests_fail_delivery(
         &self,
         request_id: Arc<str>,
-        requester_id: Arc<str>,
-        delivery_attempt_id: Arc<str>,
+        requester_id: AuthedId,
+        delivery_attempt_id: DeliveryAttemptId,
         reason: &str,
     ) -> Result<FailDeliveryResult, DatabaseError> {
-        DatabaseRequest::named("requests:failDelivery")
+        DatabaseRequest::new(functions::requests::FAIL_DELIVERY)
             .with_arg("requestId", request_id.as_ref())
-            .with_arg("requesterId", requester_id.as_ref())
-            .with_arg("deliveryAttemptId", delivery_attempt_id.as_ref())
+            .with_arg("requesterId", requester_id.as_str())
+            .with_arg("deliveryAttemptId", delivery_attempt_id.as_str())
             .with_arg("reason", reason)
             .mutate(self)
             .await
@@ -630,13 +668,13 @@ impl Database {
     pub async fn requests_release_delivery(
         &self,
         request_id: Arc<str>,
-        requester_id: Arc<str>,
-        delivery_attempt_id: Arc<str>,
+        requester_id: AuthedId,
+        delivery_attempt_id: DeliveryAttemptId,
     ) -> Result<ReleaseDeliveryResult, DatabaseError> {
-        DatabaseRequest::named("requests:releaseDelivery")
+        DatabaseRequest::new(functions::requests::RELEASE_DELIVERY)
             .with_arg("requestId", request_id.as_ref())
-            .with_arg("requesterId", requester_id.as_ref())
-            .with_arg("deliveryAttemptId", delivery_attempt_id.as_ref())
+            .with_arg("requesterId", requester_id.as_str())
+            .with_arg("deliveryAttemptId", delivery_attempt_id.as_str())
             .mutate(self)
             .await
     }
@@ -647,7 +685,7 @@ impl Database {
         &self,
         authed_id: Arc<str>,
     ) -> Result<Arc<[RequestInfoResponse]>, DatabaseError> {
-        DatabaseRequest::named("requests:getMineInProgress")
+        DatabaseRequest::new(functions::requests::GET_MINE_IN_PROGRESS)
             .with_arg("authedId", authed_id.as_ref())
             .query(self)
             .await
@@ -718,7 +756,7 @@ impl Database {
         impl futures::stream::Stream<Item = Result<LatestRequestChange, ResponseError>>,
         DatabaseError,
     > {
-        DatabaseRequest::named("requests:getLatestChange")
+        DatabaseRequest::new(functions::requests::GET_LATEST_CHANGE)
             .watch_query(self)
             .await
     }
@@ -726,7 +764,7 @@ impl Database {
     pub async fn requests_start_backfill_ordered_refs(
         &self,
     ) -> Result<BackfillStarted, DatabaseError> {
-        DatabaseRequest::named("requests:startBackfillOrderedRefs")
+        DatabaseRequest::new(functions::requests::START_BACKFILL_ORDERED_REFS)
             .mutate(self)
             .await
     }
@@ -742,9 +780,9 @@ fn status_by_status_request(
     status_type: RequestStatusType,
     limit: Option<i64>,
     cursor: Option<Arc<str>>,
-) -> DatabaseRequest {
-    let mut req =
-        DatabaseRequest::named("requests:getByStatus").with_arg("statusType", status_type.as_str());
+) -> DatabaseRequest<Query> {
+    let mut req = DatabaseRequest::new(functions::requests::GET_BY_STATUS)
+        .with_arg("statusType", status_type.as_str());
     if let Some(limit) = limit
         && limit > 0
     {
@@ -762,8 +800,8 @@ fn by_ordered_by_request(
     status_type: Option<RequestStatusType>,
     limit: Option<i64>,
     cursor: Option<Arc<str>>,
-) -> DatabaseRequest {
-    let mut req = DatabaseRequest::named("requests:getByOrderedBy")
+) -> DatabaseRequest<Query> {
+    let mut req = DatabaseRequest::new(functions::requests::GET_BY_ORDERED_BY)
         .with_arg("platform", platform.as_str())
         .with_arg("id", id);
     if let Some(status_type) = status_type {
@@ -786,8 +824,8 @@ fn by_ordered_in_request(
     status_type: Option<RequestStatusType>,
     limit: Option<i64>,
     cursor: Option<Arc<str>>,
-) -> DatabaseRequest {
-    let mut req = DatabaseRequest::named("requests:getByOrderedIn")
+) -> DatabaseRequest<Query> {
+    let mut req = DatabaseRequest::new(functions::requests::GET_BY_ORDERED_IN)
         .with_arg("platform", platform.as_str())
         .with_arg("id", id);
     if let Some(status_type) = status_type {
@@ -843,7 +881,9 @@ pub struct RequestCounts {
 
 impl Database {
     pub async fn requests_counts(&self) -> Result<RequestCounts, DatabaseError> {
-        DatabaseRequest::named("requests:counts").query(self).await
+        DatabaseRequest::new(functions::requests::COUNTS)
+            .query(self)
+            .await
     }
 
     pub async fn requests_watch_counts(
@@ -852,7 +892,7 @@ impl Database {
         impl futures::stream::Stream<Item = Result<RequestCounts, ResponseError>>,
         DatabaseError,
     > {
-        DatabaseRequest::named("requests:counts")
+        DatabaseRequest::new(functions::requests::COUNTS)
             .watch_query(self)
             .await
     }
@@ -867,7 +907,7 @@ pub enum RetryResult {
 }
 impl Database {
     pub async fn requests_retry(&self, request_id: Arc<str>) -> Result<RetryResult, DatabaseError> {
-        DatabaseRequest::named("requests:retry")
+        DatabaseRequest::new(functions::requests::RETRY)
             .with_arg("requestId", request_id.as_ref())
             .mutate(self)
             .await
@@ -884,11 +924,11 @@ impl Database {
     pub async fn requests_cancel(
         &self,
         request_id: Arc<str>,
-        by: Arc<str>,
+        by: AuthedId,
     ) -> Result<CancelResult, DatabaseError> {
-        DatabaseRequest::named("requests:cancel")
+        DatabaseRequest::new(functions::requests::CANCEL)
             .with_arg("requestId", request_id.as_ref())
-            .with_arg("by", by.as_ref())
+            .with_arg("by", by.as_str())
             .mutate(self)
             .await
     }
@@ -905,7 +945,7 @@ impl Database {
         &self,
         request_id: Arc<str>,
     ) -> Result<RemoveResult, DatabaseError> {
-        DatabaseRequest::named("requests:remove")
+        DatabaseRequest::new(functions::requests::REMOVE)
             .with_arg("requestId", request_id.as_ref())
             .mutate(self)
             .await

@@ -14,6 +14,7 @@ pub fn spawn_killable(fut: impl std::future::Future<Output = ()> + 'static + Sen
     KillSwitch { sender }
 }
 
+#[derive(Debug)]
 pub struct KillSwitch {
     sender: tokio::sync::oneshot::Sender<()>,
 }

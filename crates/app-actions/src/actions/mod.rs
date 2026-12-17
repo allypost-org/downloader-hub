@@ -6,6 +6,10 @@ use std::fmt::Debug;
 use app_config::{EntryCategory, EntryId};
 pub use common::{
     action_error::ActionError,
+    action_failure::{
+        ActionFailure, CompactMediaError, OcrImageError, RemoveBackgroundError, RenameToIdError,
+        SplitScenesError,
+    },
     action_request::{ActionOptions, ActionRequest},
     action_result::{ActionResult, ActionResultData},
 };
@@ -41,6 +45,6 @@ pub trait Action: Debug + Send + Sync {
 
 impl app_config::AsEntryId for dyn Action {
     fn entry_id(&self) -> EntryId {
-        Action::entry_id(self)
+        EntryId::new(EntryCategory::Action, self.name())
     }
 }

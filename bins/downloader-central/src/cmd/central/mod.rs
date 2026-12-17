@@ -4,7 +4,7 @@ use app_helpers::futures::run_future;
 use tracing::{Instrument, debug, instrument, warn};
 
 use super::CmdResult;
-use crate::cmd::central::config::CentralConfig;
+use crate::cmd::central::{components::ComponentExit, config::CentralConfig};
 
 mod components;
 pub mod config;
@@ -34,7 +34,7 @@ async fn async_run(config: CentralConfig) -> CmdResult {
         .await?;
 
     while let Some(res) = handles.join_next().await {
-        let (name, res) = match res {
+        let ComponentExit { name, result } = match res {
             Ok(x) => x,
             Err(e) => {
                 warn!(?e, "Component task panicked");
@@ -42,7 +42,7 @@ async fn async_run(config: CentralConfig) -> CmdResult {
             }
         };
 
-        if let Err(e) = res {
+        if let Err(e) = result {
             warn!(?name, ?e, "Component exited with error");
             continue;
         }

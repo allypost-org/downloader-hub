@@ -16,10 +16,7 @@ use crate::{
 /// the reconnect coordinator until it succeeds or the platform is shutting
 /// down; a central/database failure is never treated as an empty successful
 /// scan.
-pub async fn startup_scan(
-    rpc: &Arc<RpcClient>,
-    bot: &Arc<DiscordBot>,
-) -> Result<(), anyhow::Error> {
+pub async fn startup_scan(rpc: &Arc<RpcClient>, bot: &Arc<DiscordBot>) {
     loop {
         match rpc.work_request_list_mine_in_progress().await {
             Ok(snapshot) => {
@@ -32,7 +29,7 @@ pub async fn startup_scan(
                     recover_request(rpc, bot, req).await;
                 }
                 info!(count = snapshot.requests.len(), "startup scan complete");
-                return Ok(());
+                return;
             }
             Err(e) => {
                 error!(?e, "startup scan failed; reconnecting");

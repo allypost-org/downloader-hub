@@ -4,6 +4,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
 };
 
+#[derive(derive_more::Debug)]
 pub struct UniqueVec<T>
 where
     T: Hash + Eq + Clone,

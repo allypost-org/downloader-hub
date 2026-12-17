@@ -1,15 +1,15 @@
 use std::{path::PathBuf, sync::Arc};
 
-use app_helpers::temp_file::TempFile;
 use teloxide::{
     payloads::SendMediaGroupSetters, prelude::Requester, requests::Request, types::ReplyParameters,
 };
 use tracing::{trace, warn};
 
 use crate::cmd::{
-    _common::request_processor::PlatformDelivery,
+    _common::request_processor::{DownloadedFile, PlatformDelivery, UploadFailure},
     telegram::bot::helpers::{
-        file_group::files_to_input_media_groups, retried::try_send_to_retrying,
+        file_group::{MediaGroup, MediaGroups, files_to_input_media_groups},
+        retried::try_send_to_retrying,
         status_message::StatusMessage,
     },
 };
@@ -35,18 +35,18 @@ impl PlatformDelivery for StatusMessage {
 
     async fn copy_files_to_owner_dir(
         &self,
-        files: &[(TempFile, Option<PathBuf>)],
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        files: &[DownloadedFile],
+    ) -> Result<(), std::io::Error> {
         copy_files_to_save_dir(files, self.bot().owner_download_dir()).await
     }
 
-    async fn send_batches(
-        &self,
-        files: &[(TempFile, Option<PathBuf>)],
-    ) -> Vec<(Option<PathBuf>, String)> {
-        let (media_groups, failed_files) = files_to_input_media_groups(
+    async fn send_batches(&self, files: &[DownloadedFile]) -> Vec<UploadFailure> {
+        let MediaGroups {
+            groups: media_groups,
+            failed,
+        } = files_to_input_media_groups(
             Arc::clone(&self.bot().dependency_paths),
-            files.iter().map(|(x, _)| x),
+            files.iter().map(|file| &file.file),
             self.max_filesize(),
         )
         .await;
@@ -54,20 +54,23 @@ impl PlatformDelivery for StatusMessage {
         let replying_to_id = self.msg_replying_to_id();
         let chat_id = self.chat_id();
         let tg = self.bot_arc();
-        let mut failures: Vec<(Option<PathBuf>, String)> = failed_files
+        let mut failures = failed
             .into_iter()
-            .map(|(path, err)| (Some(path), err))
-            .collect();
+            .map(|f| UploadFailure {
+                path: Some(f.path),
+                error: f.error,
+            })
+            .collect::<Vec<_>>();
 
-        for (media_group, paths) in media_groups {
+        for MediaGroup { media, paths } in media_groups {
             let tg = Arc::clone(&tg);
             let res = try_send_to_retrying(
                 chat_id,
-                media_group,
-                Box::new(move |chat_id, media_group| {
+                media,
+                Box::new(move |chat_id, media| {
                     let tg = Arc::clone(&tg);
                     async move {
-                        tg.send_media_group(chat_id, media_group)
+                        tg.send_media_group(chat_id, media)
                             .reply_parameters(
                                 ReplyParameters::new(replying_to_id).allow_sending_without_reply(),
                             )
@@ -83,7 +86,10 @@ impl PlatformDelivery for StatusMessage {
                 Err(e) => {
                     warn!(?e, "Failed to send media group");
                     let error = e.to_string();
-                    failures.extend(paths.into_iter().map(|path| (Some(path), error.clone())));
+                    failures.extend(paths.into_iter().map(|path| UploadFailure {
+                        path: Some(path),
+                        error: error.clone(),
+                    }));
                 }
             }
         }
@@ -94,23 +100,24 @@ impl PlatformDelivery for StatusMessage {
 
 #[tracing::instrument(skip_all)]
 async fn copy_files_to_save_dir(
-    fixed_file_paths: &[(TempFile, Option<PathBuf>)],
+    files: &[DownloadedFile],
     download_dir: Option<PathBuf>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let download_dir = match download_dir {
-        Some(x) => x,
-        None => return Ok(()),
+) -> Result<(), std::io::Error> {
+    let Some(download_dir) = download_dir else {
+        return Ok(());
     };
 
-    for (file, suggested_name) in fixed_file_paths {
-        let file: &std::path::Path = file.as_ref();
+    for DownloadedFile {
+        file,
+        suggested_name,
+    } in files
+    {
+        let file = file.path();
         let file_name = suggested_name
             .as_ref()
-            .and_then(|n: &PathBuf| {
-                let p: &std::path::Path = n.as_ref();
-                p.file_name().map(std::borrow::ToOwned::to_owned)
-            })
-            .or_else(|| file.file_name().map(std::borrow::ToOwned::to_owned));
+            .and_then(|n| n.file_name())
+            .or_else(|| file.file_name())
+            .map(std::borrow::ToOwned::to_owned);
 
         let Some(file_name) = file_name else {
             continue;
@@ -118,7 +125,7 @@ async fn copy_files_to_save_dir(
         let dest = download_dir.join(file_name);
 
         trace!(?file, ?dest, "Copying file to download directory");
-        tokio::fs::copy(&file, &dest).await?;
+        tokio::fs::copy(file, &dest).await?;
         trace!(?file, ?dest, "Copied file to download directory");
     }
 

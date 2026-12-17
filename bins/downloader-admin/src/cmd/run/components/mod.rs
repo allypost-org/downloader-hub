@@ -1,11 +1,12 @@
 use std::{sync::Arc, time::Duration};
 
 use app_config::common::PeerCommsAdminConfig;
-use app_helpers::futures::retry_future::RetryConfig;
+use app_database::DatabaseError;
+use app_helpers::futures::retry_future::{RetriedOutcome, RetryConfig, RetryExhausted};
 use app_peer_comms::{
-    PeeringEndpoint,
-    rpc::{AuthenticateError, AuthenticatedClient, request},
-    ticket::{self, targeted::TicketTarget},
+    EndpointBuildError, IrohConnectError, PeeringEndpoint,
+    rpc::{AuthenticateError, AuthenticatedClient, AuthenticatedSession, request},
+    ticket::{self, FetchJoinTicketError, targeted::TicketTarget},
 };
 use arc_swap::ArcSwapOption;
 use tokio::time::sleep;
@@ -15,8 +16,30 @@ pub mod central;
 pub mod http_api;
 pub mod log_settings;
 
-pub type ComponentError = Box<dyn std::error::Error + Send + Sync>;
+#[derive(Debug, thiserror::Error)]
+pub enum ComponentError {
+    #[error("Failed to bind admin HTTP server: {0}")]
+    Bind(#[source] std::io::Error),
+    #[error("Admin HTTP server failed: {0}")]
+    Serve(#[source] std::io::Error),
+    #[error(transparent)]
+    Database(#[from] DatabaseError),
+}
+
 pub type ComponentResult = Result<(), ComponentError>;
+pub type ComponentExit = (&'static str, Result<(), RetryExhausted<ComponentError>>);
+
+#[derive(Debug, thiserror::Error)]
+enum CentralConnectError {
+    #[error("Failed to fetch join ticket: {0}")]
+    Ticket(#[from] RetryExhausted<FetchJoinTicketError>),
+    #[error("Failed to build peering endpoint: {0:?}")]
+    Peering(#[from] EndpointBuildError),
+    #[error("irpc Auth failed: {0:?}")]
+    Auth(#[source] app_peer_comms::irpc::Error),
+    #[error(transparent)]
+    Connect(#[from] IrohConnectError),
+}
 
 pub use central::CentralClient;
 
@@ -45,9 +68,9 @@ pub async fn connect_central(
         return;
     };
 
-    let mut peering: Option<Arc<PeeringEndpoint>> = None;
+    let mut peering = None;
 
-    let mut backoff_idx: usize = 0;
+    let mut backoff_idx = 0;
     loop {
         let outcome = establish_once(&config, &api, &central_slot, &mut peering).await;
 
@@ -81,7 +104,7 @@ pub async fn connect_central(
 
 enum EstablishOutcome {
     Unauthorized,
-    Transient(Box<dyn std::error::Error + Send + Sync>),
+    Transient(CentralConnectError),
     Lost,
 }
 
@@ -93,7 +116,7 @@ async fn establish_once(
 ) -> EstablishOutcome {
     let ticket = match fetch_ticket(api).await {
         Ok(t) => t,
-        Err(e) => return EstablishOutcome::Transient(e),
+        Err(e) => return EstablishOutcome::Transient(e.into()),
     };
 
     debug!(?ticket, "Got admin join ticket");
@@ -102,16 +125,16 @@ async fn establish_once(
 
     let pe = match ensure_peering(config, ticket, peering).await {
         Ok(pe) => pe,
-        Err(e) => return EstablishOutcome::Transient(e),
+        Err(e) => return EstablishOutcome::Transient(e.into()),
     };
 
-    let (client, info) = match AuthenticatedClient::connect(
+    let AuthenticatedSession { client, info } = match AuthenticatedClient::connect(
         &pe,
         central_addr,
         request::Auth {
             api_key: api.key.clone(),
             capabilities: request::Capabilities::Admin,
-            version: crate::config::Config::app_version().to_string(),
+            version: crate::build_info::VERSION.to_string(),
         },
     )
     .await
@@ -122,7 +145,7 @@ async fn establish_once(
             return EstablishOutcome::Unauthorized;
         }
         Err(AuthenticateError::Transport(e)) => {
-            return EstablishOutcome::Transient(format!("irpc Auth failed: {e:?}").into());
+            return EstablishOutcome::Transient(CentralConnectError::Auth(e));
         }
         Err(AuthenticateError::Connect(e)) => {
             return EstablishOutcome::Transient(e.into());
@@ -143,7 +166,7 @@ async fn ensure_peering(
     config: &PeerCommsAdminConfig,
     ticket: app_peer_comms::ticket::Ticket,
     peering: &mut Option<Arc<PeeringEndpoint>>,
-) -> Result<Arc<PeeringEndpoint>, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Arc<PeeringEndpoint>, EndpointBuildError> {
     if let Some(pe) = peering.as_ref() {
         return Ok(Arc::clone(pe));
     }
@@ -160,8 +183,7 @@ async fn ensure_peering(
         )
         .with_refresh_url(ticket.refresh_url)
         .build()
-        .await
-        .map_err(|e| format!("Failed to build peering endpoint: {e:?}"))?;
+        .await?;
 
     let pe = Arc::new(pe);
     *peering = Some(Arc::clone(&pe));
@@ -171,9 +193,9 @@ async fn ensure_peering(
 
 async fn fetch_ticket(
     api: &app_config::common::PeerCommsAdminApiConfig,
-) -> Result<app_peer_comms::ticket::Ticket, Box<dyn std::error::Error + Send + Sync>> {
-    let retry_cfg = RetryConfig::new().with_max_total_attempts(Some(5));
-    let (_, res) = app_helpers::futures::retry_future::run_retried(
+) -> Result<app_peer_comms::ticket::Ticket, RetryExhausted<FetchJoinTicketError>> {
+    let retry_cfg = RetryConfig::default().with_max_total_attempts(Some(5));
+    let RetriedOutcome { result: res, .. } = app_helpers::futures::retry_future::run_retried(
         "Fetch admin join ticket",
         Box::new({
             let url = api.url.clone();
@@ -181,29 +203,25 @@ async fn fetch_ticket(
             move || {
                 let url = url.clone();
                 let key = key.clone();
-                Box::pin(async move {
-                    ticket::fetch_join_ticket(&url, &key, TicketTarget::Admin)
-                        .await
-                        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                            format!("Failed to fetch join ticket: {e:?}").into()
-                        })
-                })
+                Box::pin(
+                    async move { ticket::fetch_join_ticket(&url, &key, TicketTarget::Admin).await },
+                )
             }
         }),
         retry_cfg,
     )
     .await;
-    res.map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e })
+    res
 }
 
 /// Periodically probe central until the connection looks dead (probe fails or
 /// times out N times in a row), then return so the outer loop reconnects.
 async fn watch_until_lost(central: &Arc<CentralClient>) {
     const FAILURE_THRESHOLD: u32 = 3;
-    let mut consecutive_failures: u32 = 0;
+    let mut consecutive_failures = 0_u32;
     loop {
         sleep(LIVENESS_PROBE_INTERVAL).await;
-        let probe = tokio::time::timeout(LIVENESS_PROBE_TIMEOUT, central.get_capabilities()).await;
+        let probe = tokio::time::timeout(LIVENESS_PROBE_TIMEOUT, central.capabilities()).await;
         match probe {
             Ok(Ok(_)) => {
                 if consecutive_failures > 0 {

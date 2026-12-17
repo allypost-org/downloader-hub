@@ -9,22 +9,30 @@ use crate::entity::accounts::{AccountPlaceRef, AccountUserRef};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "Type", rename_all = "lowercase")]
 pub enum Rule {
-    Ban {
-        reason: String,
-        #[serde(
-            with = "crate::helpers::serde::jiff::timestamp::option",
-            default,
-            skip_serializing_if = "Option::is_none"
-        )]
-        ends_at: Option<jiff::Timestamp>,
-    },
+    Ban(BanRule),
     #[serde(rename_all = "camelCase")]
-    Limit {
-        #[serde(with = "crate::helpers::serde::bigint")]
-        count: u64,
-        #[serde(rename = "timeframeMs", with = "crate::helpers::serde::jiff::span")]
-        timeframe: jiff::Span,
-    },
+    Limit(LimitRule),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BanRule {
+    pub reason: String,
+    #[serde(
+        with = "crate::helpers::serde::jiff::timestamp::option",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ends_at: Option<jiff::Timestamp>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LimitRule {
+    #[serde(with = "crate::helpers::serde::bigint")]
+    pub count: u64,
+    #[serde(rename = "timeframeMs", with = "crate::helpers::serde::jiff::span")]
+    pub timeframe: jiff::Span,
 }
 
 /// Row in `downloader_hub_restrictions`.

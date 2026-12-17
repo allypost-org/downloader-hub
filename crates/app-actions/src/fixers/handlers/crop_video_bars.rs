@@ -5,7 +5,10 @@ use std::{
     time::Duration,
 };
 
-use app_helpers::{ffprobe, temp_dir::TempDir, trash::move_to_trash};
+use app_helpers::{
+    ffprobe,
+    fs::{temp_dir::TempDir, trash::move_to_trash},
+};
 use serde::{Deserialize, Serialize};
 use tokio::{fs, process::Command};
 use tracing::{debug, trace, warn};
@@ -16,8 +19,9 @@ use crate::{
         Fixer, FixerReturn, IntoFixerReturn,
         common::{
             FixRequest, FixResult,
-            command::CmdError,
-            crop_filter::{CropError, CropFilter},
+            command::{CmdError, FailedCommand, FailedCommandStatus},
+            crop_filter::CropFilter,
+            fix_failure::{CropError, MissingFilePart},
         },
     },
 };
@@ -110,13 +114,21 @@ async fn do_auto_crop_video(ctx: &ActionCtx, file_path: &Path) -> Result<PathBuf
         let file_name = file_path
             .file_stem()
             .and_then(OsStr::to_str)
-            .ok_or_else(|| CropError::NoFilePart("stem".to_string(), file_path.to_path_buf()))?;
+            .ok_or_else(|| {
+                CropError::NoFilePart(MissingFilePart {
+                    part: "stem".to_string(),
+                    path: file_path.to_path_buf(),
+                })
+            })?;
 
         let file_extension = file_path
             .extension()
             .and_then(OsStr::to_str)
             .ok_or_else(|| {
-                CropError::NoFilePart("extension".to_string(), file_path.to_path_buf())
+                CropError::NoFilePart(MissingFilePart {
+                    part: "extension".to_string(),
+                    path: file_path.to_path_buf(),
+                })
             })?;
 
         file_path.with_file_name(format!("{file_name}.ac.{file_extension}"))
@@ -144,12 +156,14 @@ async fn do_auto_crop_video(ctx: &ActionCtx, file_path: &Path) -> Result<PathBuf
 
     if !res.success() {
         return Err(CropError::CommandError(CmdError::FailedStatus(
-            "Failed to extract crop data from video frames".into(),
-            res,
+            FailedCommandStatus {
+                command: "Failed to extract crop data from video frames".into(),
+                status: res,
+            },
         )));
     }
 
-    if let Err(e) = move_to_trash(file_path) {
+    if let Err(e) = move_to_trash(file_path, &ctx.trash) {
         warn!("Failed to move file {file_path:?} to trash: {e:?}");
     }
 
@@ -189,10 +203,10 @@ async fn generate_crop_filter(ctx: &ActionCtx, file_path: &Path) -> Result<CropF
         .map_err(|e| CropError::CommandError(CmdError::Run(e)))?;
 
     if !res.status.success() {
-        return Err(CropError::CommandError(CmdError::Failed(
-            "Failed to convert video to frames".into(),
-            res.into(),
-        )));
+        return Err(CropError::CommandError(CmdError::Failed(FailedCommand {
+            command: "Failed to convert video to frames".into(),
+            output: res.into(),
+        })));
     }
 
     debug!("Generated frames successfully");

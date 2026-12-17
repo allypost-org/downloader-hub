@@ -85,7 +85,7 @@ impl TelegramBot {
     pub async fn run(
         bot: Arc<Self>,
         rpc: Arc<crate::peering::rpc::RpcClient>,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), teloxide::RequestError> {
         info!("Starting command bot...");
 
         let me = bot.get_me().await?;

@@ -3,17 +3,21 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Database, DatabaseError, DatabaseRequest, entity::authed::AuthedForRole, error::ResponseError,
+    Database, DatabaseError, DatabaseRequest, api::functions, entity::authed::AuthedForRole,
+    error::ResponseError,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "Type", rename_all = "kebab-case")]
 pub enum AuthedInfoResponse {
     Authorized(AuthedInfo),
-    NotAuthorized {
-        #[serde(rename = "error")]
-        error: String,
-    },
+    NotAuthorized(NotAuthorizedResponse),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotAuthorizedResponse {
+    #[serde(rename = "error")]
+    pub error: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,7 +51,7 @@ impl Database {
         token: Arc<str>,
     ) -> Result<AuthedInfoResponse, DatabaseError> {
         let token = normalize_api_token(token);
-        DatabaseRequest::named("authed:getInfoByToken")
+        DatabaseRequest::new(functions::authed::GET_INFO_BY_TOKEN)
             .with_arg("token", token.as_ref())
             .query(self)
             .await
@@ -59,7 +63,7 @@ impl Database {
         &self,
         id: Arc<str>,
     ) -> Result<AuthedInfoResponse, DatabaseError> {
-        DatabaseRequest::named("authed:getInfoById")
+        DatabaseRequest::new(functions::authed::GET_INFO_BY_ID)
             .with_arg("id", id.as_ref())
             .query(self)
             .await
@@ -81,7 +85,7 @@ impl Database {
         impl futures::stream::Stream<Item = Result<Arc<[AuthedIdWithExpiry]>, ResponseError>>,
         DatabaseError,
     > {
-        DatabaseRequest::named("authed:getAll")
+        DatabaseRequest::new(functions::authed::GET_ALL)
             .watch_query(self)
             .await
     }
@@ -102,7 +106,9 @@ pub struct AuthedFullInfo {
 }
 impl Database {
     pub async fn authed_list_full(&self) -> Result<Arc<[AuthedFullInfo]>, DatabaseError> {
-        DatabaseRequest::named("authed:listFull").query(self).await
+        DatabaseRequest::new(functions::authed::LIST_FULL)
+            .query(self)
+            .await
     }
 
     /// Live subscription to the full authed list (including names). Emits only
@@ -114,7 +120,7 @@ impl Database {
         impl futures::stream::Stream<Item = Result<Arc<[AuthedFullInfo]>, ResponseError>>,
         DatabaseError,
     > {
-        DatabaseRequest::named("authed:listFull")
+        DatabaseRequest::new(functions::authed::LIST_FULL)
             .watch_query(self)
             .await
     }
@@ -127,20 +133,30 @@ pub struct AuthedCreateInfo {
     pub token: Arc<str>,
 }
 
+/// A newtype so `readonly` cannot be confused with the other arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Readonly(pub bool);
+
+impl From<bool> for Readonly {
+    fn from(value: bool) -> Self {
+        Self(value)
+    }
+}
+
 impl Database {
     pub async fn authed_create(
         &self,
         name: &str,
         for_role: AuthedForRole,
-        readonly: bool,
+        readonly: Readonly,
         only_tagged: Option<Vec<String>>,
         expires_at: Option<i64>,
     ) -> Result<AuthedCreateInfo, DatabaseError> {
-        let for_str: &'static str = (&for_role).into();
-        let mut req = DatabaseRequest::named("authed:create")
+        let for_str = <&'static str>::from(&for_role);
+        let mut req = DatabaseRequest::new(functions::authed::CREATE)
             .with_arg("name", name)
             .with_arg("for", for_str)
-            .with_arg("readonly", readonly);
+            .with_arg("readonly", readonly.0);
         if let Some(tags) = only_tagged {
             req = req.with_arg(
                 "onlyTagged",
@@ -161,16 +177,20 @@ impl Database {
 pub enum AuthedRotateTokenResult {
     NotFound,
     #[serde(rename_all = "camelCase")]
-    Ok {
-        token: Arc<str>,
-    },
+    Ok(RotatedToken),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RotatedToken {
+    pub token: Arc<str>,
 }
 impl Database {
     pub async fn authed_rotate_token(
         &self,
         id: Arc<str>,
     ) -> Result<AuthedRotateTokenResult, DatabaseError> {
-        DatabaseRequest::named("authed:rotateToken")
+        DatabaseRequest::new(functions::authed::ROTATE_TOKEN)
             .with_arg("id", id.as_ref())
             .mutate(self)
             .await
@@ -185,7 +205,7 @@ pub enum AuthedRevokeResult {
 }
 impl Database {
     pub async fn authed_revoke(&self, id: Arc<str>) -> Result<AuthedRevokeResult, DatabaseError> {
-        DatabaseRequest::named("authed:revoke")
+        DatabaseRequest::new(functions::authed::REVOKE)
             .with_arg("id", id.as_ref())
             .mutate(self)
             .await
@@ -200,7 +220,7 @@ pub enum AuthedRemoveResult {
 }
 impl Database {
     pub async fn authed_remove(&self, id: Arc<str>) -> Result<AuthedRemoveResult, DatabaseError> {
-        DatabaseRequest::named("authed:remove")
+        DatabaseRequest::new(functions::authed::REMOVE)
             .with_arg("id", id.as_ref())
             .mutate(self)
             .await

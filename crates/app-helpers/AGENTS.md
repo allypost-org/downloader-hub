@@ -6,10 +6,7 @@ Grab-bag of utility modules. No single theme; mostly thin wrappers around std / 
 
 - No config module - helpers take config by parameter (e.g. `ffprobe*` take `&ProgramPathConfig`); `cache_dir()` comes from `app_config::common::ProjectConfig`.
 - `futures` - `run_future`, `TaskController`, `retry_future` (`keep_running`, `run_retried`, `RetryConfig`). Used by every long-running binary.
-- `ffprobe` - shells out to `ffprobe`.
-- `file_*` - file type / size / time / name helpers.
-- `trash` - moves files to OS trash via the `trash` crate.
-- `temp_dir`, `temp_file` - RAII temp artifacts.
+- `fs` - filesystem helpers: `dirs`, `file_*` (type / size / time / name), `temp_dir`, `temp_file`, `trash` (moves files to OS trash via the `trash` crate).
 - `tree_yielder` - async tree walker. The only file in the repo with a `#[test]`.
 - `ip`, `domain` - network/DNS helpers.
-- `unique_vec`, `results`, `encoding`, `id`, `dirs` - small utilities.
+- `unique_vec`, `results`, `encoding`, `id` - small utilities.

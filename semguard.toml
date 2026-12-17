@@ -1,0 +1,123 @@
+# semguard: rules over this program's graph. See https://github.com/leostera/semguard.
+
+[project]
+# The cache's project id. Default: the Git repository's root commit.
+# id = "my-project"
+
+[files]
+# Excluded from the program, as globs relative to this file.
+# Produced by `convex dev`; AGENTS.md, Database: never edit `_generated/`.
+exclude = [
+  "crates/app-database/convex/_generated/*",
+]
+
+[rules]
+# The rule packs semguard ships that are checked: `semguard rules --packs` lists them.
+packs = [
+  "rust",
+  "structure",
+  "typescript",
+]
+# Where the project's own rules are: one <rule>.dl file per rule.
+dir = ".semguard/rules"
+# Rules whose violations are reported but don't fail `semguard check`, rules that fail it,
+# and rules that aren't run. A pack's rule is named `<pack>/<rule>`.
+warn = []
+# Require separate enum payload structs and promote the remaining pack warnings.
+deny = [
+  "database-serde-field-names",
+  "debug-url-as-str",
+  "derive-thiserror",
+  "mod-rs",
+  "no-blocking-fs",
+  "no-env-outside-config",
+  "no-inline-enum-structs",
+  "no-manual-debug-impl",
+  "no-plain-fetch",
+  "prefer-inferred-let",
+  "public-types-are-debug",
+  "query-options-factories",
+  "repeated-parameter-types",
+  "typed-errors",
+  "rust/borrowed-params",
+  "rust/comment-banner",
+  "rust/comment-change-narration",
+  "rust/comment-commented-out-code",
+  "rust/comment-emoji",
+  "rust/comment-empty-label",
+  "rust/comment-legacy",
+  "rust/comment-restates-code",
+  "rust/comment-tracker-reference",
+  "rust/comment-vague-todo",
+  "rust/deep-nesting",
+  "rust/expect-over-allow",
+  "rust/functions-become-methods",
+  "rust/newtype-primitives",
+  "rust/no-anyhow-in-library",
+  "rust/no-bool-params",
+  "rust/no-box-leak",
+  "rust/no-forwarding",
+  "rust/no-get-prefix",
+  "rust/no-glob-import",
+  "rust/no-ignored-tests",
+  "rust/no-local-use",
+  "rust/no-mem-forget",
+  "rust/no-panic-in-library",
+  "rust/no-ref-binding",
+  "rust/no-thread-sleep",
+  "rust/no-tuples",
+  "rust/no-unwrap",
+  "rust/no-weasel-names",
+  "rust/no-wildcard-arm",
+  "rust/single-impl-trait",
+  "rust/stringly-typed-kinds",
+  "rust/test-names-describe",
+  "rust/too-many-params",
+  "structure/duplicate-helpers",
+  "structure/large-types",
+  "structure/long-files",
+  "structure/scratch-files",
+  "structure/utils-dumping-ground",
+  "structure/version-suffixed-files",
+  "structure/wide-modules",
+  "typescript/catch-log-and-continue",
+  "typescript/comment-banner",
+  "typescript/comment-change-narration",
+  "typescript/comment-commented-out-code",
+  "typescript/comment-emoji",
+  "typescript/comment-empty-label",
+  "typescript/comment-legacy",
+  "typescript/comment-restates-code",
+  "typescript/comment-tracker-reference",
+  "typescript/comment-vague-todo",
+  "typescript/fetch-without-timeout",
+  "typescript/lint-disable-says-why",
+  "typescript/nested-closures",
+  "typescript/no-await-in-loop",
+  "typescript/no-barrel-reexports",
+  "typescript/no-deep-package-imports",
+  "typescript/no-explicit-any",
+  "typescript/no-floating-promise-then",
+  "typescript/no-hardcoded-urls",
+  "typescript/no-inner-html",
+  "typescript/no-json-roundtrip-clone",
+  "typescript/no-math-random-ids",
+  "typescript/no-non-null-assertion",
+  "typescript/no-process-exit-in-library",
+  "typescript/no-skipped-tests",
+  "typescript/no-sleep-in-tests",
+  "typescript/no-window-globals",
+  "typescript/sort-has-comparator",
+  "typescript/ts-expect-error-says-why",
+  "typescript/type-guards-say-is",
+]
+off = [
+  "rust/function-size",
+  "rust/no-mod-rs",
+  "rust/no-print-in-library",
+  "rust/no-process-exit",
+  "rust/public-types-are-debug",
+  "structure/private-module-import",
+  "typescript/no-console",
+  "typescript/no-as-cast",
+]

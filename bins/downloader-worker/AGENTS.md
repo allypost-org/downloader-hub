@@ -4,7 +4,7 @@ Fetches download jobs from central and processes them using `app-actions`. See r
 
 ## Layout
 
-- `src/cmd/work/rpc.rs` - irpc `RpcClient` (over `irpc-iroh`); authenticates with the API key on connect (the `Auth` call). Worker-side methods: `get_work_item` (blocks until central hands an item this worker hasn't refused; central pre-takes), `refuse_work_item`, and the processing calls (free/update-status/add-errors/move-to-waiting/fail).
+- `src/cmd/work/rpc.rs` - irpc `RpcClient` (over `irpc-iroh`); authenticates with the API key on connect (the `Auth` call). Worker-side methods: `work_item` (blocks until central hands an item this worker hasn't refused; central pre-takes), `refuse_work_item`, and the processing calls (free/update-status/add-errors/move-to-waiting/fail).
 - `src/cmd/work/app/mod.rs` - main loop, wrapped in `keep_running("Worker", ...)`. Connects the irpc session, then loops: `getWorkItem` -> `can_process`? `process` : `refuse` -> repeat. Sequential (one item at a time).
 - `src/cmd/work/app/process.rs` - the download -> fix -> blob-stage pipeline (`process_work_request` + `download_and_fix`).
 - `src/cmd/work/app/broadcaster/mod.rs` - thin fire-and-forget facade over the irpc `RpcClient`; keeps the `send_work_request_*` names so the pipeline is unchanged.

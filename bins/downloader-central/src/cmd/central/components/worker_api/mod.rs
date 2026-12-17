@@ -28,7 +28,7 @@ pub async fn run(
         Ok(listener) => listener,
         Err(e) => {
             error!(?e, "Failed to bind to worker API");
-            return Err(e.into());
+            return Err(super::ComponentError::Bind(e));
         }
     };
 
@@ -48,6 +48,6 @@ pub async fn run(
     .await
     .map_err(|e| {
         error!(?e, "Failed to start server");
-        e.into()
+        super::ComponentError::Serve(e)
     })
 }

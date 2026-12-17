@@ -11,8 +11,13 @@ pub fn run(cfg: CmdConfig) {
     }
 }
 
-pub type CmdErr = Box<dyn std::error::Error + Send + Sync>;
-pub type CmdResult = Result<(), CmdErr>;
+#[derive(Debug, thiserror::Error)]
+pub enum CmdError {
+    #[error(transparent)]
+    Peering(#[from] app_peer_comms::EndpointBuildError),
+}
+
+pub type CmdResult = Result<(), CmdError>;
 
 impl CmdConfig {
     fn run(self) -> CmdResult {

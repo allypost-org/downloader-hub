@@ -4,10 +4,12 @@ use app_peer_comms::{
     irpc::{self, channel::mpsc::Receiver},
     message::v1::{
         central::{
-            ack_delivery_result::WorkRequestAckResult,
-            fail_delivery_result::WorkRequestFailDeliveryResult,
-            finish_delivery_result::WorkRequestFinishDeliveryResult,
-            release_delivery_result::WorkRequestReleaseDeliveryResult,
+            results::{
+                ack_delivery_result::{ClaimedDelivery, WorkRequestAckResult},
+                fail_delivery_result::WorkRequestFailDeliveryResult,
+                finish_delivery_result::WorkRequestFinishDeliveryResult,
+                release_delivery_result::WorkRequestReleaseDeliveryResult,
+            },
             work_request::request::status::WorkRequestStatus,
             work_request_watch_event::WorkRequestWatchEvent,
         },
@@ -18,6 +20,7 @@ use tokio::time::{Instant, timeout_at};
 use tracing::{debug, info, warn};
 
 use super::{PlatformDelivery, RpcClient, download_and_deliver};
+use crate::peering::rpc::{DeliveryAttemptRef, DeliveryFailureRef};
 
 /// Slightly shorter than the 10-minute delivery lease so the bot can release
 /// the matching lease itself before the scheduled cleanup normally fires.
@@ -90,10 +93,10 @@ where
     };
 
     match ack {
-        WorkRequestAckResult::Claimed {
+        WorkRequestAckResult::Claimed(ClaimedDelivery {
             delivery_attempt_id,
             files,
-        } => {
+        }) => {
             let lease_started_at = Instant::now();
             let lease = DeliveryLease {
                 rpc,
@@ -151,11 +154,13 @@ async fn watch_for_delivery_abort(rx: &mut Receiver<WorkRequestWatchEvent>) -> D
     loop {
         match rx.recv().await {
             Ok(Some(WorkRequestWatchEvent::Request(req))) => match req.status() {
-                WorkRequestStatus::Failed { reason, .. } => {
-                    return DeliveryAbort::Failed(reason.clone());
+                WorkRequestStatus::Failed(failed) => {
+                    return DeliveryAbort::Failed(failed.reason.clone());
                 }
-                WorkRequestStatus::Done { .. } => return DeliveryAbort::Unavailable,
-                _ => {}
+                WorkRequestStatus::Done(_) => return DeliveryAbort::Unavailable,
+                WorkRequestStatus::Pending
+                | WorkRequestStatus::InProgress(_)
+                | WorkRequestStatus::Delivering(_) => {}
             },
             Ok(Some(WorkRequestWatchEvent::Unavailable) | None) | Err(_) => {
                 return DeliveryAbort::Unavailable;
@@ -238,8 +243,10 @@ impl DeliveryLease<'_, Delivered> {
                 "finish",
                 self.lease_started_at + DELIVERY_OPERATION_TIMEOUT,
                 || {
-                    self.rpc
-                        .work_request_finish_delivery(request_id.clone(), self.attempt.clone())
+                    self.rpc.work_request_finish_delivery(DeliveryAttemptRef {
+                        request_id: request_id.clone(),
+                        delivery_attempt_id: self.attempt.clone(),
+                    })
                 },
                 |result| {
                     let outcome = match result {
@@ -313,11 +320,11 @@ impl<Stage: Sync> DeliveryLease<'_, Stage> {
                 "fail",
                 self.lease_started_at + DELIVERY_LEASE_TIMEOUT,
                 || {
-                    self.rpc.work_request_fail_delivery(
-                        request_id.clone(),
-                        self.attempt.clone(),
-                        Arc::from(DELIVERY_FAILURE_REASON),
-                    )
+                    self.rpc.work_request_fail_delivery(DeliveryFailureRef {
+                        request_id: request_id.clone(),
+                        delivery_attempt_id: self.attempt.clone(),
+                        reason: Arc::from(DELIVERY_FAILURE_REASON),
+                    })
                 },
                 |result| {
                     let outcome = match result {
@@ -353,8 +360,10 @@ impl<Stage: Sync> DeliveryLease<'_, Stage> {
             "release",
             self.lease_started_at + DELIVERY_LEASE_TIMEOUT,
             || {
-                self.rpc
-                    .work_request_release_delivery(self.request_id.clone(), self.attempt.clone())
+                self.rpc.work_request_release_delivery(DeliveryAttemptRef {
+                    request_id: self.request_id.clone(),
+                    delivery_attempt_id: self.attempt.clone(),
+                })
             },
             |result| match result {
                 WorkRequestReleaseDeliveryResult::BackendError => ControlFlow::Continue(()),

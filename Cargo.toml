@@ -9,7 +9,6 @@ description = "A meme downloader"
 license = "MPL-2.0"
 
 [workspace.dependencies]
-anyhow = "1.0.104"
 app-actions = { path = "crates/app-actions", version = "*" }
 app-config = { path = "crates/app-config", version = "*" }
 app-database = { path = "crates/app-database", version = "*" }

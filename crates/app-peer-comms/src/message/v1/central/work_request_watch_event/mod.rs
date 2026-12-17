@@ -10,7 +10,7 @@ use crate::message::v1::central::work_request::WorkRequest;
 /// is exhausted. `BackendError` ends the stream after a Convex failure.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(clippy::large_enum_variant)]
+#[expect(clippy::large_enum_variant)]
 pub enum WorkRequestWatchEvent {
     Request(WorkRequest),
     Unavailable,

@@ -2,8 +2,8 @@ use std::process::{ExitStatus, Output};
 
 use thiserror::Error;
 
-use super::FixerError;
-
+#[derive(derive_more::Debug)]
+#[debug("{inner:?}")]
 pub struct CmdOutput {
     inner: Output,
 }
@@ -45,38 +45,47 @@ impl From<Output> for CmdOutput {
     }
 }
 
-impl std::fmt::Debug for CmdOutput {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.inner.fmt(f)
-    }
-}
-
 #[derive(Debug, Error)]
 pub enum CmdError {
     #[error(transparent)]
     Run(std::io::Error),
     #[error(
-        "Command {0} failed with status {status:?} and output {output:?}",
-        status = .1.status(),
-        output = .1.stderr(),
+        "Command {command} failed with status {status:?} and output {output:?}",
+        command = .0.command,
+        status = .0.output.status(),
+        output = .0.output.stderr(),
     )]
-    Failed(String, CmdOutput),
-    #[error("Command {0} failed with status {1:?}")]
-    FailedStatus(String, ExitStatus),
+    Failed(FailedCommand),
+    #[error(
+        "Command {command} failed with status {status:?}",
+        command = .0.command,
+        status = .0.status
+    )]
+    FailedStatus(FailedCommandStatus),
     #[error(transparent)]
     Decode(#[from] CmdOutputErr),
     #[error("Command timed out")]
     Timeout,
+    #[error("Imagemagick returned an error: {0}")]
+    Imagemagick(String),
+    #[error("Imagemagick finished but the output file {0:?} does not exist")]
+    ImagemagickNoOutput(std::path::PathBuf),
+}
+
+#[derive(Debug)]
+pub struct FailedCommand {
+    pub command: String,
+    pub output: CmdOutput,
+}
+
+#[derive(Debug)]
+pub struct FailedCommandStatus {
+    pub command: String,
+    pub status: ExitStatus,
 }
 
 #[derive(Debug, Error)]
 pub enum CmdOutputErr {
     #[error(transparent)]
     DecodeError(#[from] std::string::FromUtf8Error),
-}
-
-impl From<CmdOutputErr> for FixerError {
-    fn from(err: CmdOutputErr) -> Self {
-        Self::CommandError(err.into())
-    }
 }

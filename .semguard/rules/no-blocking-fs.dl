@@ -1,0 +1,17 @@
+% `std::fs` blocks the tokio worker thread it runs on; nearly all of this code
+% runs inside async tasks. Use `tokio::fs`, or wrap a synchronous API (e.g.
+% `zip`) in `tokio::task::spawn_blocking` and say so with
+% `semguard: -no-blocking-fs`.
+%
+% The facts carry no `async` marker, so this checks every function outside the
+% synchronous helpers in `app_helpers::fs`, `app-logger`'s startup and build
+% scripts.
+blocking_fs_exempt(F) :- ref(F, _, "call", _, _), matchesRegex(F, "^<?(app_helpers::fs::|app_logger::)").
+blocking_fs_exempt(F) :- ref(F, _, "call", _, _), matchesRegex(F, "^<?build:").
+
+blocking_fs_at(File, Line) :-
+    ref(F, T, "call", File, Line),
+    matchesRegex(T, "^std::fs::"),
+    !blocking_fs_exempt(F).
+
+blocking_fs_at(File, Line)

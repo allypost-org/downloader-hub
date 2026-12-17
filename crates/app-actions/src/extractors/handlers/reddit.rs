@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::{ExtractInfoRequest, ExtractedInfo, Extractor};
+use super::{ExtractInfoRequest, ExtractedInfo, Extractor, ExtractorError};
 use crate::{
     ActionCtx,
     downloaders::handlers::{generic::Generic, yt_dlp::YtDlp},
@@ -29,7 +29,7 @@ impl Extractor for Reddit {
         &self,
         _ctx: &ActionCtx,
         request: &ExtractInfoRequest,
-    ) -> Result<ExtractedInfo, String> {
+    ) -> Result<ExtractedInfo, ExtractorError> {
         let url = {
             let mut x = request.url.clone();
             if x.query_pairs().all(|(k, _)| k != "s") {
@@ -40,7 +40,7 @@ impl Extractor for Reddit {
         };
         let file_ext = url.path().split('.').next_back().unwrap_or_default();
         let info = {
-            let x = ExtractedInfo::from_url(request, url.as_str());
+            let x = ExtractedInfo::from_url(request, url.clone());
             match file_ext {
                 "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "tiff" | "tif" | "ico" => {
                     x.with_preferred_downloader(Some(Generic))

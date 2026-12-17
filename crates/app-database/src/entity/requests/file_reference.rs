@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(derive_more::Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FileReference {
     Url(FileUrl),
@@ -37,18 +37,54 @@ impl FileReference {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HttpHeader {
+    pub key: String,
+    pub value: String,
+}
+
+/// Serializes as `[[key, value]]` to keep the stored `info` JSON unchanged
+/// from when this was `Vec<(String, String)>`.
+mod serde_headers {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::HttpHeader;
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<HttpHeader>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = Vec::<(String, String)>::deserialize(deserializer)?;
+        Ok(raw
+            .into_iter()
+            .map(|(key, value)| HttpHeader { key, value })
+            .collect())
+    }
+
+    pub fn serialize<S>(headers: &[HttpHeader], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        headers
+            .iter()
+            .map(|header| (&header.key, &header.value))
+            .collect::<Vec<_>>()
+            .serialize(serializer)
+    }
+}
+
 #[derive(derive_more::Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileUrl {
-    #[debug("{:?}", url.as_str())]
     #[serde(rename = "u")]
+    #[debug("{:?}", url.as_str())]
     pub url: url::Url,
 
     #[serde(default, rename = "m")]
     pub method: Arc<str>,
 
-    #[serde(default, rename = "h")]
-    pub headers: Vec<(String, String)>,
+    #[serde(default, with = "serde_headers", rename = "h")]
+    pub headers: Vec<HttpHeader>,
 
     #[serde(default, with = "crate::helpers::serde::size::option", rename = "fsm")]
     pub max_filesize: Option<size::Size>,
@@ -80,7 +116,10 @@ impl FileUrl {
         K: Into<String>,
         V: Into<String>,
     {
-        self.headers.push((key.into(), value.into()));
+        self.headers.push(HttpHeader {
+            key: key.into(),
+            value: value.into(),
+        });
         self
     }
 
@@ -93,7 +132,10 @@ impl FileUrl {
     {
         self.headers = headers
             .into_iter()
-            .map(|(k, v)| (k.into(), v.into()))
+            .map(|(k, v)| HttpHeader {
+                key: k.into(),
+                value: v.into(),
+            })
             .collect();
 
         self

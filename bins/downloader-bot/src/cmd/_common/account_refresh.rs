@@ -2,26 +2,28 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 use app_database::entity::accounts::{AccountPlace, AccountUser, Platform};
 use app_peer_comms::message::v1::central::{
-    complete_account_refresh_result::CompleteAccountRefreshResult,
-    get_account_refresh_item_result::GetAccountRefreshItemResult,
+    results::{
+        complete_account_refresh_result::CompleteAccountRefreshResult,
+        get_account_refresh_item_result::GetAccountRefreshItemResult,
+    },
     work_request::{WorkRequest, WorkRequestInfo},
 };
 use tracing::{error, info, warn};
 
-use crate::peering::rpc::RpcClient;
+use crate::peering::rpc::{RpcClient, WorkRequestFailParams};
 
-pub type UserFetchFut = Pin<Box<dyn Future<Output = Result<AccountUser, String>> + Send>>;
-pub type PlaceFetchFut = Pin<Box<dyn Future<Output = Result<AccountPlace, String>> + Send>>;
+pub type UserFetchFut<E> = Pin<Box<dyn Future<Output = Result<AccountUser, E>> + Send>>;
+pub type PlaceFetchFut<E> = Pin<Box<dyn Future<Output = Result<AccountPlace, E>> + Send>>;
 
-pub async fn run_refresh_loop(
+pub async fn run_refresh_loop<E: std::fmt::Display>(
     rpc: Arc<RpcClient>,
     platform: Platform,
-    fetch_user: impl Fn(&str) -> UserFetchFut + Send + Sync,
-    fetch_place: impl Fn(&str) -> PlaceFetchFut + Send + Sync,
+    fetch_user: impl Fn(&str) -> UserFetchFut<E> + Send + Sync,
+    fetch_place: impl Fn(&str) -> PlaceFetchFut<E> + Send + Sync,
 ) {
     let poll_interval = std::time::Duration::from_secs(5);
     loop {
-        match rpc.get_account_refresh_item(platform).await {
+        match rpc.account_refresh_item(platform).await {
             Ok(GetAccountRefreshItemResult::Ok(work)) => {
                 process_one(&rpc, *work, &fetch_user, &fetch_place).await;
             }
@@ -29,7 +31,7 @@ pub async fn run_refresh_loop(
                 tokio::time::sleep(poll_interval).await;
             }
             Ok(GetAccountRefreshItemResult::BackendError) => {
-                warn!("get_account_refresh_item backend error; backing off");
+                warn!("account_refresh_item backend error; backing off");
                 tokio::time::sleep(poll_interval).await;
             }
             Ok(GetAccountRefreshItemResult::Unauthorized) => {
@@ -37,18 +39,18 @@ pub async fn run_refresh_loop(
                 return;
             }
             Err(e) => {
-                warn!(?e, "get_account_refresh_item failed; backing off");
+                warn!(?e, "account_refresh_item failed; backing off");
                 tokio::time::sleep(poll_interval).await;
             }
         }
     }
 }
 
-async fn process_one(
+async fn process_one<E: std::fmt::Display>(
     rpc: &RpcClient,
     work: WorkRequest,
-    fetch_user: &(impl Fn(&str) -> UserFetchFut + Sync),
-    fetch_place: &(impl Fn(&str) -> PlaceFetchFut + Sync),
+    fetch_user: &(impl Fn(&str) -> UserFetchFut<E> + Sync),
+    fetch_place: &(impl Fn(&str) -> PlaceFetchFut<E> + Sync),
 ) {
     let request_id = work.request_id();
     let WorkRequestInfo::RefreshAccountInfo(payload) = work.info().clone() else {
@@ -89,7 +91,10 @@ async fn process_one(
             .cloned()
             .unwrap_or_else(|| "no account metadata fetched".to_string());
         if let Err(e) = rpc
-            .work_request_fail(request_id.clone(), reason.into())
+            .work_request_fail(WorkRequestFailParams {
+                request_id: request_id.clone(),
+                reason: reason.into(),
+            })
             .await
         {
             warn!(?e, %request_id, "failed to fail account refresh request");
@@ -100,10 +105,10 @@ async fn process_one(
     if let Err(e) = rpc.accounts_upsert(users, places).await {
         error!(?e, %request_id, "accounts_upsert failed during refresh");
         if let Err(fail_err) = rpc
-            .work_request_fail(
-                request_id.clone(),
-                format!("accounts upsert failed: {e}").into(),
-            )
+            .work_request_fail(WorkRequestFailParams {
+                request_id: request_id.clone(),
+                reason: format!("accounts upsert failed: {e}").into(),
+            })
             .await
         {
             warn!(?fail_err, %request_id, "failed to fail account refresh after upsert error");

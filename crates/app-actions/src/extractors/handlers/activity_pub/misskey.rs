@@ -5,17 +5,17 @@ use serde::Deserialize;
 use tracing::{debug, trace};
 use url::Url;
 
-use super::{APHandler, HandleResult, node_info::NodeInfo};
+use super::{HandleResult, node_info::NodeInfo};
 use crate::{
     ActionCtx,
-    extractors::{ExtractedUrlInfo, handlers::twitter::Twitter},
+    extractors::{ActivityPubError, ExtractedUrlInfo, handlers::twitter::Twitter},
 };
 
 #[derive(Debug)]
-pub struct MisskeyHandler;
+pub struct Misskey;
 
 #[async_trait::async_trait]
-impl APHandler for MisskeyHandler {
+impl super::APResolver for Misskey {
     fn can_handle(&self, info: &NodeInfo, _url: &str) -> bool {
         matches!(
             info.software.name.to_lowercase().as_str(),
@@ -29,8 +29,8 @@ impl APHandler for MisskeyHandler {
         ctx: &ActionCtx,
         info: &NodeInfo,
         url: &str,
-    ) -> Result<HandleResult, String> {
-        let url = Url::parse(url).map_err(|e| e.to_string())?;
+    ) -> Result<HandleResult, ActivityPubError> {
+        let url = Url::parse(url).map_err(ActivityPubError::InvalidPostUrl)?;
 
         let post_id = url
             .path_segments()
@@ -46,7 +46,7 @@ impl APHandler for MisskeyHandler {
         let mut urls = post_info
             .media_urls()
             .into_iter()
-            .map(|x| x.to_string().into())
+            .map(ExtractedUrlInfo::from)
             .collect::<Vec<ExtractedUrlInfo>>();
 
         urls.push(Twitter.screenshot_tweet_url_info(ctx, &url));
@@ -61,7 +61,7 @@ struct PostInfo {
 }
 impl PostInfo {
     #[tracing::instrument(skip(url))]
-    async fn from_id(url: &Url, id: &str) -> Result<Self, String> {
+    async fn from_id(url: &Url, id: &str) -> Result<Self, ActivityPubError> {
         let api_url = {
             let mut url = url.clone();
 
@@ -72,17 +72,17 @@ impl PostInfo {
         };
         trace!(?api_url, ?id, "Getting post info");
 
-        let body: HashMap<_, _> = HashMap::from_iter([("noteId", id)]);
+        let body = std::iter::once(("noteId", id)).collect::<HashMap<_, _>>();
 
         Client::base()?
             .post(api_url)
             .json(&body)
             .send()
             .await
-            .map_err(|e| format!("Failed to get toot info: {:?}", e))?
+            .map_err(ActivityPubError::PostRequest)?
             .json()
             .await
-            .map_err(|e| format!("Failed to parse toot info: {:?}", e))
+            .map_err(ActivityPubError::PostParse)
     }
 
     fn media_urls(&self) -> Vec<Url> {
@@ -90,7 +90,8 @@ impl PostInfo {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(derive_more::Debug, Deserialize)]
 struct PostFile {
+    #[debug("{:?}", url.as_str())]
     url: Url,
 }

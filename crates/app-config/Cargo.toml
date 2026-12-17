@@ -19,6 +19,7 @@ jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 size.workspace = true
+thiserror.workspace = true
 toml = "1.2.1"
 url.workspace = true
 validator = { version = "0.21.0", features = ["derive"] }

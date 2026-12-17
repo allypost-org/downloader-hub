@@ -1,8 +1,6 @@
-use std::convert::Into;
-
 use app_config::{EntryCategory, EntryId};
-use app_helpers::file_time::transferable_file_times;
-pub use common::{FixRequest, FixResult, FixerError, FixerReturn};
+use app_helpers::fs::file_time::transferable_file_times;
+pub use common::{FixRequest, FixResult, FixerError, FixerReturn, IntoFixerReturn};
 pub use handlers::ALL_FIXERS;
 use handlers::FixerInstance;
 use tracing::{Instrument, debug, trace, warn};
@@ -27,7 +25,7 @@ pub trait Fixer: std::fmt::Debug + Send + Sync {
         true
     }
 
-    #[allow(unused_variables)]
+    #[expect(unused_variables)]
     async fn can_run_for(&self, ctx: &crate::ActionCtx, request: &FixRequest) -> bool {
         true
     }
@@ -37,20 +35,7 @@ pub trait Fixer: std::fmt::Debug + Send + Sync {
 
 impl app_config::AsEntryId for dyn Fixer + Send + Sync {
     fn entry_id(&self) -> EntryId {
-        Fixer::entry_id(self)
-    }
-}
-
-pub trait IntoFixerReturn {
-    fn into_fixer_return(self) -> FixerReturn;
-}
-impl<T, E> IntoFixerReturn for Result<T, E>
-where
-    T: Into<FixResult>,
-    E: Into<FixerError>,
-{
-    fn into_fixer_return(self) -> FixerReturn {
-        self.map(Into::into).map_err(Into::into)
+        EntryId::new(EntryCategory::Fixer, self.name())
     }
 }
 

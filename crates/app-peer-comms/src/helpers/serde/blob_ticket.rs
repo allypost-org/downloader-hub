@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use serde::{Deserialize, Deserializer, Serializer};
+use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
 pub fn serialize<S>(
     ticket: &iroh_blobs::ticket::BlobTicket,
@@ -16,8 +16,6 @@ pub fn deserialize<'de, D>(deserializer: D) -> Result<iroh_blobs::ticket::BlobTi
 where
     D: Deserializer<'de>,
 {
-    use serde::de::Error;
-
     let s = String::deserialize(deserializer)?;
 
     iroh_blobs::ticket::BlobTicket::from_str(s.as_str()).map_err(D::Error::custom)

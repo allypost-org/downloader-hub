@@ -1,12 +1,15 @@
-use std::future::Future;
+use std::{future::Future, sync::mpsc, time::Duration};
 
-use tracing::error;
+use tracing::{error, warn};
+
+const FORCE_EXIT_SECS: u64 = 8;
 
 pub fn run_future<F>(fut: F) -> Option<F::Output>
 where
     F: Future,
 {
     let token = tokio_util::sync::CancellationToken::new();
+    let (shutdown_done_tx, shutdown_done_rx) = mpsc::channel::<()>();
     #[cfg(not(target_os = "windows"))]
     {
         let token = token.clone();
@@ -15,16 +18,18 @@ where
 
         std::thread::spawn(move || {
             if let Some(signal) = signals.forever().next() {
-                use tracing::{error, warn};
-
                 warn!("Received signal {signal}, shutting down");
                 token.cancel();
-                let secs = 8;
-                std::thread::sleep(std::time::Duration::from_secs(secs));
-                error!(
-                    "Could not shut down gracefully after {secs} seconds, forcefully shutting down"
-                );
-                std::process::exit(1);
+                if shutdown_done_rx
+                    .recv_timeout(Duration::from_secs(FORCE_EXIT_SECS))
+                    .is_err()
+                {
+                    error!(
+                        "Could not shut down gracefully after {FORCE_EXIT_SECS} seconds, \
+                         forcefully shutting down"
+                    );
+                    std::process::exit(1);
+                }
             }
         });
     }
@@ -39,5 +44,10 @@ where
 
     let res = token.run_until_cancelled(fut);
 
-    runtime.block_on(res)
+    let out = runtime.block_on(res);
+    // Dropping the runtime waits on in-flight blocking tasks, so the force-exit
+    // deadline must keep covering it.
+    drop(runtime);
+    let _ = shutdown_done_tx.send(());
+    out
 }

@@ -1,3 +1,5 @@
+use std::num::ParseIntError;
+
 use base64::Engine;
 
 #[must_use]
@@ -37,7 +39,7 @@ pub const BASE36_CHARS: [char; 36] = [
 
 pub trait BaseEncoding: Sized {
     fn to_base(self, base: u32) -> String;
-    fn convert_from_base(str: &str, base: u32) -> Result<Self, String>;
+    fn convert_from_base(str: &str, base: u32) -> Result<Self, ParseIntError>;
 }
 
 macro_rules! impl_base_encoding {
@@ -68,8 +70,8 @@ macro_rules! impl_base_encoding {
                 result.chars().rev().collect()
             }
 
-            fn convert_from_base(s: &str, base: $base_type) -> Result<Self, String> {
-                Self::from_str_radix(s, base).map_err(|e| e.to_string())
+            fn convert_from_base(s: &str, base: $base_type) -> Result<Self, ParseIntError> {
+                Self::from_str_radix(s, base)
             }
         }
     };

@@ -1,18 +1,11 @@
 use std::path::PathBuf;
 
-use app_config::{
-    BUILD_DATE, BUILD_RUSTC_VERSION, BootConfig, Dumpable, LogFormat, common::APPLICATION_NAME,
-};
+use app_config::{BootConfig, Dumpable, LogFormat};
 use clap::Parser;
-use const_format::concatcp;
 use serde::{Deserialize, Serialize};
 use validator::Validate;
 
 use crate::cmd::_config::CmdConfig;
-
-pub static APPLICATION_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub static APPLICATION_NAME_WITH_VERSION: &str =
-    concatcp!(APPLICATION_NAME, " v", APPLICATION_VERSION);
 
 #[derive(Debug, Clone, Serialize, Deserialize, Parser, Validate, Dumpable)]
 pub struct Config {
@@ -52,21 +45,3 @@ pub struct Config {
 }
 
 impl BootConfig for Config {}
-
-impl Config {
-    pub const fn build_date() -> &'static str {
-        BUILD_DATE
-    }
-
-    pub const fn rustc_version() -> &'static str {
-        BUILD_RUSTC_VERSION
-    }
-
-    pub const fn app_name_with_version() -> &'static str {
-        APPLICATION_NAME_WITH_VERSION
-    }
-
-    pub const fn app_version() -> &'static str {
-        APPLICATION_VERSION
-    }
-}

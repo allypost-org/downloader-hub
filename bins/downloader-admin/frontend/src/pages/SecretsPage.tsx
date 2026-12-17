@@ -1,13 +1,14 @@
 import { useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import {
-  api,
   type AccountPlaceInfo,
   type AccountPlatform,
   type AccountRef,
   type AccountUserInfo,
   type SecretEntry,
 } from "@/lib/api";
+import { accountQueries } from "@/lib/queries/accounts";
+import { secretMutations, secretQueries } from "@/lib/queries/secrets";
 import { useAuthStore } from "@/stores/auth-store";
 import { AccountAutocomplete } from "@/components/AccountAutocomplete";
 import { Badge } from "@/components/ui/badge";
@@ -18,14 +19,10 @@ import { Input } from "@/components/ui/input";
 const PLATFORMS: AccountPlatform[] = ["telegram", "discord"];
 
 export function SecretsPage() {
-  const qc = useQueryClient();
   const readonly = useAuthStore((s) => s.me?.readonly ?? false);
-  const list = useQuery({
-    queryKey: ["secrets"],
-    queryFn: api.listSecrets,
-  });
-  const users = useQuery({ queryKey: ["account-users"], queryFn: api.listAccountUsers });
-  const places = useQuery({ queryKey: ["account-places"], queryFn: api.listAccountPlaces });
+  const list = useQuery(secretQueries.list());
+  const users = useQuery(accountQueries.users());
+  const places = useQuery(accountQueries.places());
 
   const [name, setName] = useState("");
   const [value, setValue] = useState("");
@@ -33,21 +30,16 @@ export function SecretsPage() {
   const [allowedPlaces, setAllowedPlaces] = useState<AccountRef[]>([]);
 
   const create = useMutation({
-    mutationFn: () =>
-      api.setSecret({ name: name.trim(), value, allowedUsers, allowedPlaces }),
+    ...secretMutations.set(),
     onSuccess: () => {
       setName("");
       setValue("");
       setAllowedUsers([]);
       setAllowedPlaces([]);
-      qc.invalidateQueries({ queryKey: ["secrets"] });
     },
   });
 
-  const remove = useMutation({
-    mutationFn: (secretName: string) => api.removeSecret(secretName),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["secrets"] }),
-  });
+  const remove = useMutation(secretMutations.remove());
 
   function removeSecret(secretName: string) {
     if (window.confirm(`Delete secret "${secretName}"?`)) {
@@ -86,7 +78,9 @@ export function SecretsPage() {
             className="space-y-3"
             onSubmit={(e) => {
               e.preventDefault();
-              if (name.trim() && value) create.mutate();
+              if (name.trim() && value) {
+                create.mutate({ name: name.trim(), value, allowedUsers, allowedPlaces });
+              }
             }}
           >
             <label className="block space-y-1.5">
@@ -221,6 +215,12 @@ function RestrictionSummary({ secret }: { secret: SecretEntry }) {
   );
 }
 
+function withoutRef(
+  target: AccountRef,
+): (x: AccountRef) => boolean {
+  return (x) => !(x.platform === target.platform && x.id === target.id);
+}
+
 function RefList({
   label,
   kind,
@@ -265,9 +265,7 @@ function RefList({
               <button
                 type="button"
                 disabled={readonly}
-                onClick={() =>
-                  onChange(list.filter((x) => !(x.platform === r.platform && x.id === r.id)))
-                }
+                onClick={() => onChange(list.filter(withoutRef(r)))}
                 className="ml-0.5 text-muted-foreground hover:text-foreground disabled:opacity-50"
                 aria-label={`Remove ${r.platform} ${r.id}`}
               >

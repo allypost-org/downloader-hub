@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { api } from "@/lib/api";
+import { centralQueries } from "@/lib/queries/central";
 import { useAuthedNames } from "@/lib/useAuthedNames";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -21,14 +21,12 @@ export function NodesPage() {
   }
 
   const sessions = useQuery({
-    queryKey: ["central-sessions"],
-    queryFn: () => api.centralSessions(),
+    ...centralQueries.sessions(),
     refetchInterval: 10_000,
     retry: 0,
   });
   const parked = useQuery({
-    queryKey: ["central-parked"],
-    queryFn: () => api.centralParkedWorkers(),
+    ...centralQueries.parkedWorkers(),
     refetchInterval: 10_000,
     retry: 0,
   });

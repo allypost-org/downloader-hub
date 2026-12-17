@@ -29,18 +29,26 @@ pub struct CapabilitiesSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WorkerCapabilities {
+    #[serde(default)]
+    pub extractors: Vec<HandlerEntry>,
+    #[serde(default)]
+    pub downloaders: Vec<HandlerEntry>,
+    #[serde(default)]
+    pub fixers: Vec<HandlerEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotCapabilities {
+    pub platform: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Capabilities {
-    Worker {
-        #[serde(default)]
-        extractors: Vec<HandlerEntry>,
-        #[serde(default)]
-        downloaders: Vec<HandlerEntry>,
-        #[serde(default)]
-        fixers: Vec<HandlerEntry>,
-    },
-    Bot {
-        platform: String,
-    },
+    Worker(WorkerCapabilities),
+    Bot(BotCapabilities),
     Admin,
 }
 
@@ -268,25 +276,15 @@ pub enum LogSettingsResult {
 #[serde(rename_all = "camelCase")]
 pub struct GetSecrets;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(derive_more::Debug, Clone, Serialize, Deserialize)]
 pub struct SecretEntry {
     pub name: String,
+    #[debug("[redacted]")]
     pub value: String,
     #[serde(default)]
     pub allowed_users: Vec<AccountUserRef>,
     #[serde(default)]
     pub allowed_places: Vec<AccountPlaceRef>,
-}
-
-impl std::fmt::Debug for SecretEntry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SecretEntry")
-            .field("name", &self.name)
-            .field("value", &"[redacted]")
-            .field("allowed_users", &self.allowed_users)
-            .field("allowed_places", &self.allowed_places)
-            .finish()
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

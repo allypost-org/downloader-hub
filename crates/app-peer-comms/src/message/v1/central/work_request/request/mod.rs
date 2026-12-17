@@ -60,10 +60,10 @@ impl WorkRequest {
     }
 
     #[must_use]
-    pub fn into_parts(self) -> (info::WorkRequestInfo, WorkRequestMeta) {
-        (
-            self.info,
-            WorkRequestMeta {
+    pub fn into_parts(self) -> WorkRequestParts {
+        WorkRequestParts {
+            info: self.info,
+            meta: WorkRequestMeta {
                 request_id: self.request_id,
                 metadata: self.metadata,
                 status: self.status,
@@ -71,8 +71,15 @@ impl WorkRequest {
                 ordered_by: self.ordered_by,
                 ordered_in: self.ordered_in,
             },
-        )
+        }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkRequestParts {
+    pub info: info::WorkRequestInfo,
+    pub meta: WorkRequestMeta,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

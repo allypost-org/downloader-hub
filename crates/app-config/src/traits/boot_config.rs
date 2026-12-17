@@ -3,6 +3,14 @@ use validator::Validate;
 
 use crate::{Dumpable, validators::print_validation_errors};
 
+/// Error type of [`BootConfig::init_parsed`].
+///
+/// Parsing, validation, and dumping all abort the process or panic, so
+/// `init_parsed` never returns `Err`.
+#[derive(Debug, thiserror::Error)]
+#[error("configuration could not be initialized")]
+pub struct InitConfigError;
+
 pub trait BootConfig: Parser + Validate + Dumpable + Sized {
     #[must_use]
     fn resolve_paths(self) -> Self {
@@ -22,7 +30,7 @@ pub trait BootConfig: Parser + Validate + Dumpable + Sized {
         parsed
     }
 
-    fn init_parsed() -> Result<Self, String> {
+    fn init_parsed() -> Result<Self, InitConfigError> {
         Ok(Self::parse_validated().dump_if_needed())
     }
 }

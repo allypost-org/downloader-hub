@@ -1,13 +1,14 @@
 import { useMemo, useState } from "react";
 import { type ColumnDef } from "@tanstack/react-table";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import {
-  api,
   type AccountPlatform,
   type AccountPlaceInfo,
   type AccountUserInfo,
   type RestrictionInfo,
 } from "@/lib/api";
+import { accountQueries } from "@/lib/queries/accounts";
+import { restrictionMutations, restrictionQueries } from "@/lib/queries/restrictions";
 import { useAccountNames } from "@/lib/useAccountNames";
 import {
   buildRule,
@@ -169,7 +170,6 @@ function RestrictionEditor({
   places?: AccountPlaceInfo[];
   onClose: () => void;
 }) {
-  const qc = useQueryClient();
   const readonly = useAuthStore((s) => s.me?.readonly ?? false);
   const [f, setF] = useState<FullForm>(() => formFromRow(row));
   const [error, setError] = useState<string | null>(null);
@@ -177,18 +177,20 @@ function RestrictionEditor({
     setF((prev) => ({ ...prev, ...patch }));
 
   const save = useMutation({
-    mutationFn: () => {
-      const { body, error: err } = buildBody(f);
-      if (!body) throw new Error(err ?? "invalid input");
-      return api.updateRestriction(row.id, body);
-    },
+    ...restrictionMutations.update(),
     onMutate: () => setError(null),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["restrictions"] });
-      onClose();
-    },
+    onSuccess: onClose,
     onError: (e: Error) => setError(e.message),
   });
+
+  function submit() {
+    const { body, error: err } = buildBody(f);
+    if (!body) {
+      setError(err ?? "invalid input");
+      return;
+    }
+    save.mutate({ id: row.id, body });
+  }
 
   return (
     <Card className="lg:sticky lg:top-6">
@@ -204,7 +206,7 @@ function RestrictionEditor({
         <ScopeFields f={f} set={set} users={users} places={places} readonly={readonly} />
         <RestrictionRuleFields f={f} set={set} readonly={readonly} />
         {error && <p className="text-sm text-destructive">{error}</p>}
-        <Button disabled={readonly || save.isPending} onClick={() => save.mutate()}>
+        <Button disabled={readonly || save.isPending} onClick={submit}>
           {save.isPending ? "Saving\u2026" : "Save"}
         </Button>
       </CardContent>
@@ -213,26 +215,17 @@ function RestrictionEditor({
 }
 
 export function RestrictionsPage() {
-  const qc = useQueryClient();
   const readonly = useAuthStore((s) => s.me?.readonly ?? false);
   const names = useAccountNames();
 
-  const bans = useQuery({
-    queryKey: ["restrictions", "ban"],
-    queryFn: () => api.listRestrictions("ban"),
-  });
-  const limits = useQuery({
-    queryKey: ["restrictions", "limit"],
-    queryFn: () => api.listRestrictions("limit"),
-  });
+  const bans = useQuery(restrictionQueries.list("ban"));
+  const limits = useQuery(restrictionQueries.list("limit"));
   const users = useQuery({
-    queryKey: ["accounts", "users"],
-    queryFn: () => api.listAccountUsers(),
+    ...accountQueries.users(),
     refetchInterval: 30_000,
   });
   const places = useQuery({
-    queryKey: ["accounts", "places"],
-    queryFn: () => api.listAccountPlaces(),
+    ...accountQueries.places(),
     refetchInterval: 30_000,
   });
 
@@ -251,25 +244,24 @@ export function RestrictionsPage() {
   }, [all, filter]);
 
   const create = useMutation({
-    mutationFn: () => {
-      const { body, error: err } = buildBody(createForm);
-      if (!body) throw new Error(err ?? "invalid input");
-      return api.createRestriction(body);
-    },
+    ...restrictionMutations.create(),
     onMutate: () => setCreateError(null),
-    onSuccess: () => {
-      setCreateForm(emptyForm(createForm.ruleType));
-      void qc.invalidateQueries({ queryKey: ["restrictions"] });
-    },
+    onSuccess: () => setCreateForm(emptyForm(createForm.ruleType)),
     onError: (e: Error) => setCreateError(e.message),
   });
 
+  function submitCreate() {
+    const { body, error: err } = buildBody(createForm);
+    if (!body) {
+      setCreateError(err ?? "invalid input");
+      return;
+    }
+    create.mutate(body);
+  }
+
   const remove = useMutation({
-    mutationFn: (id: string) => api.removeRestriction(id),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["restrictions"] });
-      setSelected(null);
-    },
+    ...restrictionMutations.remove(),
+    onSuccess: () => setSelected(null),
   });
 
   const columns: ColumnDef<RestrictionInfo>[] = [
@@ -357,7 +349,7 @@ export function RestrictionsPage() {
           {createError && <p className="text-sm text-destructive">{createError}</p>}
           <Button
             disabled={readonly || create.isPending}
-            onClick={() => create.mutate()}
+            onClick={submitCreate}
           >
             {create.isPending ? "Creating\u2026" : "Create"}
           </Button>

@@ -1,6 +1,7 @@
 import { v } from "convex/values";
 import { mutation, query } from "./_generated/server";
 import { pick } from "convex-helpers";
+import type { Doc } from "./_generated/dataModel";
 import {
   accountPlaceRef,
   accountUserRef,
@@ -13,7 +14,7 @@ const restrictionReturn = {
   ...pick(restriction, ["user", "place", "rule"]),
 };
 
-function mapRow(row: any) {
+function mapRow(row: Doc<typeof restrictionId>) {
   return {
     id: row._id,
     user: row.user,

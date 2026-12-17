@@ -2,13 +2,34 @@ use std::path::Path;
 
 use validator::ValidationError;
 
-fn is_directory(path: &Path) -> Result<(), &'static str> {
+#[derive(Debug, thiserror::Error)]
+pub enum InvalidDirectoryError {
+    #[error("Directory does not exist")]
+    Missing,
+    #[error("Path is not a directory")]
+    NotADirectory,
+    #[error("Failed to canonicalize path")]
+    Canonicalize(#[source] std::io::Error),
+}
+
+impl InvalidDirectoryError {
+    // `ValidationError` codes must be `&'static str`.
+    const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Missing => "Directory does not exist",
+            Self::NotADirectory => "Path is not a directory",
+            Self::Canonicalize(_) => "Failed to canonicalize path",
+        }
+    }
+}
+
+fn is_directory(path: &Path) -> Result<(), InvalidDirectoryError> {
     if !path.exists() {
-        return Err("Directory does not exist");
+        return Err(InvalidDirectoryError::Missing);
     }
 
     if !path.is_dir() {
-        return Err("Path is not a directory");
+        return Err(InvalidDirectoryError::NotADirectory);
     }
 
     Ok(())
@@ -16,7 +37,7 @@ fn is_directory(path: &Path) -> Result<(), &'static str> {
 
 pub fn validate_is_directory(path: &Path) -> Result<(), ValidationError> {
     if let Err(e) = is_directory(path) {
-        return Err(ValidationError::new(e));
+        return Err(ValidationError::new(e.as_str()));
     }
 
     Ok(())
@@ -46,8 +67,8 @@ pub fn value_parser_parse_valid_directory() -> impl clap::builder::TypedValuePar
         let path = path
             .to_path_buf()
             .canonicalize()
-            .map_err(|_| "Failed to canonicalize path")?;
+            .map_err(InvalidDirectoryError::Canonicalize)?;
 
-        Ok::<_, &str>(path)
+        Ok::<_, InvalidDirectoryError>(path)
     }
 }

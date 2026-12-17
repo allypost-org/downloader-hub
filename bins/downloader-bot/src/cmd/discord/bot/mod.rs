@@ -12,11 +12,17 @@ use serenity::{
 use tracing::{debug, info, trace, warn};
 
 use crate::{
-    cmd::discord::{
-        bot::discord_bot::{DiscordBot, DiscordBotKey},
-        broadcaster::{Broadcast, BroadcastData, MessageBroadcaster},
+    build_info,
+    cmd::{
+        _common::capabilities::{CapabilityKind, fetch, render},
+        discord::{
+            bot::discord_bot::{DiscordBot, DiscordBotKey},
+            broadcaster::{
+                Broadcast, BroadcastData, ChannelBroadcast, EditBroadcast, MessageBroadcaster,
+                ReactionBroadcast, ReplyBroadcast,
+            },
+        },
     },
-    config::Config,
     peering::rpc::RpcClient,
 };
 
@@ -24,21 +30,21 @@ pub mod discord_bot;
 pub mod handlers;
 pub mod helpers;
 
-pub struct Handler {
+pub struct EventRouter {
     is_loop_running: AtomicBool,
     about_text: String,
     broadcaster: MessageBroadcaster,
     rpc: Arc<RpcClient>,
 }
 
-pub struct HandlerConfig {
+pub struct EventRouterConfig {
     pub about_text: String,
     pub broadcaster: MessageBroadcaster,
     pub rpc: Arc<RpcClient>,
 }
 
-impl Handler {
-    pub fn new(config: HandlerConfig) -> Self {
+impl EventRouter {
+    pub fn new(config: EventRouterConfig) -> Self {
         Self {
             is_loop_running: AtomicBool::new(false),
             about_text: config.about_text,
@@ -82,7 +88,7 @@ pub enum BotCommand {
     /// The bot will download all supported files from the URLs and fix them up using the available fixers.
     /// The resulting files will be sent as a reply to the message that triggered the command.
     #[clap(visible_aliases = ["df"])]
-    DownloadAndFix { urls: Vec<url::Url> },
+    DownloadAndFix(DownloadAndFixArgs),
 
     /// List the available extractors (URL handlers).
     ListExtractors,
@@ -92,6 +98,12 @@ pub enum BotCommand {
 
     /// List the available fixers (post-processors).
     ListFixers,
+}
+
+#[derive(derive_more::Debug, Clone, Serialize, Deserialize, Parser)]
+pub struct DownloadAndFixArgs {
+    #[debug("{:?}", urls.iter().map(url::Url::as_str).collect::<Vec<_>>())]
+    pub urls: Vec<url::Url>,
 }
 impl BotCommand {
     pub fn parse(s: &str) -> Result<Self, clap::Error> {
@@ -108,14 +120,14 @@ impl BotCommand {
 }
 
 #[serenity::async_trait]
-impl EventHandler for Handler {
+impl EventHandler for EventRouter {
     async fn ready(&self, ctx: Context, ready: Ready) {
         info!(id = %ready.user.id, user = ?ready.user.name, shard = ?ready.shard, "Discord bot ready");
 
         trace!("Setting activity");
         ctx.shard
             .set_activity(Some(serenity::all::ActivityData::custom(
-                Config::app_name_with_version(),
+                build_info::NAME_WITH_VERSION,
             )));
         trace!("Activity set");
     }
@@ -136,51 +148,10 @@ impl EventHandler for Handler {
             // One-shot startup scan: recover in-progress/delivering requests as
             // supervised per-request watchers. Per-request watches own their
             // own lifecycles now; there is no persistent snapshot loop.
-            if let Err(e) = handlers::work_request::startup_scan(&rpc, &bot).await {
-                warn!(?e, "Startup scan exited with error; giving up");
-            }
+            handlers::work_request::startup_scan(&rpc, &bot).await;
         });
 
-        tokio::task::spawn({
-            async move {
-                loop {
-                    debug!("Starting to watch message broadcaster");
-                    let mut broadcast_iter = broadcaster.recv();
-                    while let Ok(broadcast) = broadcast_iter.recv().await {
-                        let Err(broadcast_err) =
-                            handle_broadcast(broadcast.clone(), ctx.clone()).await
-                        else {
-                            continue;
-                        };
-
-                        if !matches!(
-                            broadcast_err.as_ref(),
-                            serenity::Error::Io(_) | serenity::Error::ExceededLimit(_, _)
-                        ) {
-                            continue;
-                        }
-
-                        warn!(?broadcast, ?broadcast_err, "Failed to handle broadcast");
-                        let broadcaster = broadcaster.clone();
-                        tokio::task::spawn(async move {
-                            let delay = 1000 + rand::random_range(0..=1000);
-                            let delay = std::time::Duration::from_millis(delay);
-                            debug!(?broadcast, ?delay, "Repeating broadcast after delay");
-                            tokio::time::sleep(delay).await;
-                            trace!(?broadcast, "Sending broadcast");
-                            broadcaster.send_message(broadcast);
-                        });
-                    }
-
-                    let about_two_seconds = 2000 + rand::random_range(0..2000);
-                    let about_two_seconds = std::time::Duration::from_millis(about_two_seconds);
-
-                    debug!(time = ?about_two_seconds, "Message broadcaster stream finished. Sleeping for a random amount of time...");
-
-                    tokio::time::sleep(about_two_seconds).await;
-                }
-            }
-        });
+        tokio::task::spawn(broadcast_loop(broadcaster, ctx.clone()));
 
         self.is_loop_running.store(true, Ordering::Relaxed);
     }
@@ -247,7 +218,8 @@ impl EventHandler for Handler {
             BotCommand::About => {
                 _ = msg.reply(&ctx, self.about_text.clone()).await;
             }
-            BotCommand::DownloadAndFix { urls: cmd_urls } => {
+            BotCommand::DownloadAndFix(cmd_urls) => {
+                let DownloadAndFixArgs { urls: cmd_urls } = cmd_urls;
                 let combined_urls = if cmd_urls.is_empty() { urls } else { cmd_urls };
                 let bot = Self::discord_bot(&ctx).await;
                 handlers::message::handle_download_request(
@@ -259,20 +231,63 @@ impl EventHandler for Handler {
                 )
                 .await;
             }
-            BotCommand::ListExtractors | BotCommand::ListDownloaders | BotCommand::ListFixers => {
-                use crate::cmd::_common::capabilities::{CapabilityKind, fetch, render};
-                let kind = match cmd {
-                    BotCommand::ListExtractors => CapabilityKind::Extractors,
-                    BotCommand::ListDownloaders => CapabilityKind::Downloaders,
-                    _ => CapabilityKind::Fixers,
-                };
-                let text = fetch(self.rpc.as_ref()).await.map_or_else(
-                    || "Failed to fetch capabilities from central.".to_string(),
-                    |summary| render(kind, &summary),
-                );
+            BotCommand::ListExtractors => {
+                let text = handle_list_command(&self.rpc, CapabilityKind::Extractors).await;
+                _ = msg.reply(&ctx, text).await;
+            }
+            BotCommand::ListDownloaders => {
+                let text = handle_list_command(&self.rpc, CapabilityKind::Downloaders).await;
+                _ = msg.reply(&ctx, text).await;
+            }
+            BotCommand::ListFixers => {
+                let text = handle_list_command(&self.rpc, CapabilityKind::Fixers).await;
                 _ = msg.reply(&ctx, text).await;
             }
         }
+    }
+}
+
+async fn handle_list_command(rpc: &RpcClient, kind: CapabilityKind) -> String {
+    fetch(rpc).await.map_or_else(
+        || "Failed to fetch capabilities from central.".to_string(),
+        |summary| render(kind, &summary),
+    )
+}
+
+async fn broadcast_loop(broadcaster: MessageBroadcaster, ctx: Arc<Context>) {
+    loop {
+        debug!("Starting to watch message broadcaster");
+        let mut broadcast_iter = broadcaster.recv();
+        while let Ok(broadcast) = broadcast_iter.recv().await {
+            let Err(broadcast_err) = handle_broadcast(broadcast.clone(), ctx.clone()).await else {
+                continue;
+            };
+
+            if !matches!(
+                broadcast_err.as_ref(),
+                serenity::Error::Io(_) | serenity::Error::ExceededLimit(_, _)
+            ) {
+                continue;
+            }
+
+            warn!(?broadcast, ?broadcast_err, "Failed to handle broadcast");
+            let broadcaster = broadcaster.clone();
+            tokio::task::spawn(async move {
+                let delay = 1000 + rand::random_range(0..=1000);
+                let delay = std::time::Duration::from_millis(delay);
+                debug!(?broadcast, ?delay, "Repeating broadcast after delay");
+                tokio::time::sleep(delay).await;
+                trace!(?broadcast, "Sending broadcast");
+                broadcaster.send_message(broadcast);
+            });
+        }
+
+        let about_two_seconds = 2000 + rand::random_range(0..2000);
+        let about_two_seconds = std::time::Duration::from_millis(about_two_seconds);
+
+        debug!(time = ?about_two_seconds, "Message broadcaster stream finished. Sleeping for a random amount of time...");
+
+        tokio::time::sleep(about_two_seconds).await;
     }
 }
 
@@ -284,23 +299,26 @@ async fn handle_broadcast(
         BroadcastData::Global(msg) => {
             trace!(?msg, "Global message");
         }
-        BroadcastData::ToChannel(channel_id, msg) => {
-            trace!(?channel_id, ?msg, "To channel message");
-            channel_id.send_message(&ctx, msg.clone()).await?;
+        BroadcastData::ToChannel(ChannelBroadcast {
+            channel_id,
+            message,
+        }) => {
+            trace!(?channel_id, ?message, "To channel message");
+            channel_id.send_message(&ctx, message.clone()).await?;
         }
-        BroadcastData::Reply(msg, reply_msg) => {
-            trace!(?msg, ?reply_msg, "Reply message");
-            let reply_msg = reply_msg.clone().reference_message(msg);
-            msg.channel_id.send_message(&ctx, reply_msg).await?;
+        BroadcastData::Reply(ReplyBroadcast { message, reply }) => {
+            trace!(?message, ?reply, "Reply message");
+            let reply = reply.clone().reference_message(message);
+            message.channel_id.send_message(&ctx, reply).await?;
         }
-        BroadcastData::Edit(msg, edit_msg) => {
-            trace!(?msg, ?edit_msg, "Edit message");
-            let mut msg = msg.clone();
-            msg.edit(&ctx, edit_msg.clone()).await?;
+        BroadcastData::Edit(EditBroadcast { message, edit }) => {
+            trace!(?message, ?edit, "Edit message");
+            let mut message = message.clone();
+            message.edit(&ctx, edit.clone()).await?;
         }
-        BroadcastData::Reaction(msg, reaction) => {
-            trace!(?msg, ?reaction, "Reaction message");
-            msg.react(&ctx, reaction.clone()).await?;
+        BroadcastData::Reaction(ReactionBroadcast { message, reaction }) => {
+            trace!(?message, ?reaction, "Reaction message");
+            message.react(&ctx, reaction.clone()).await?;
         }
     }
 

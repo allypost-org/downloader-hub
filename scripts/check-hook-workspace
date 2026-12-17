@@ -20,6 +20,21 @@ for pkg in bins/downloader-admin/frontend crates/app-database; do
     ln -sfn "$root/$pkg/node_modules" "$pkg/node_modules"
 done
 
+# AGENTS.md: rustup's cargo must win over a distro cargo, which ignores
+# rust-toolchain.toml and has no musl std (E0463). semguard is installed in
+# the same bin directory.
+PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+export PATH
+
+# TypeScript-only commits never trigger the cargo step, whose `just lint` is
+# otherwise the only place pre-commit runs semguard
+case $mode in
+    frontend|convex)
+        echo "==> semguard"
+        semguard check --format full
+        ;;
+esac
+
 case $mode in
     frontend)
         cd bins/downloader-admin/frontend
@@ -36,10 +51,6 @@ case $mode in
 esac
 
 export CARGO_TARGET_DIR="$root/target"
-# AGENTS.md: rustup's cargo must win over a distro cargo, which ignores
-# rust-toolchain.toml and has no musl std (E0463)
-PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
-export PATH
 # build.rs must run: without it the checkout has no frontend/dist and the
 # RustEmbed derive fails to compile. The variable triggers on mere presence,
 # so unset rather than blank it.
@@ -47,5 +58,5 @@ unset SKIP_FRONTEND_BUILD
 
 echo "==> Cargo.lock sync"
 cargo metadata --locked --format-version 1 > /dev/null
-echo "==> fmt-check + clippy"
+echo "==> fmt-check + clippy + semguard"
 exec just lint

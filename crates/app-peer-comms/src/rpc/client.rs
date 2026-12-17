@@ -3,6 +3,7 @@ use std::ops::Deref;
 use super::{AuthResult, AuthedInfo, CentralProtocol, RPC_ALPN, request};
 use crate::{IrohEndpointAddr, PeeringEndpoint};
 
+#[derive(Debug)]
 pub struct AuthenticatedClient(irpc::Client<CentralProtocol>);
 
 #[derive(Debug, thiserror::Error)]
@@ -15,12 +16,18 @@ pub enum AuthenticateError {
     Transport(#[from] irpc::Error),
 }
 
+#[derive(Debug)]
+pub struct AuthenticatedSession {
+    pub client: AuthenticatedClient,
+    pub info: AuthedInfo,
+}
+
 impl AuthenticatedClient {
     pub async fn connect(
         peering: &PeeringEndpoint,
         central_addr: IrohEndpointAddr,
         auth: request::Auth,
-    ) -> Result<(Self, AuthedInfo), AuthenticateError> {
+    ) -> Result<AuthenticatedSession, AuthenticateError> {
         let connection = peering
             .router
             .endpoint()
@@ -29,7 +36,10 @@ impl AuthenticatedClient {
         // Auth applies to this QUIC connection, so reconnecting must authenticate again.
         let client = irpc::Client::boxed(irpc_iroh::IrohRemoteConnection::new(connection));
         match client.rpc(auth).await? {
-            AuthResult::Ok(info) => Ok((Self(client), info)),
+            AuthResult::Ok(info) => Ok(AuthenticatedSession {
+                client: Self(client),
+                info,
+            }),
             AuthResult::Unauthorized => Err(AuthenticateError::Unauthorized),
         }
     }

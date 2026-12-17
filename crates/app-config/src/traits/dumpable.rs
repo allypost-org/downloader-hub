@@ -9,7 +9,6 @@ pub enum DumpConfigType {
     Toml,
 }
 pub trait Dumpable: Serialize + CommandFactory {
-    #[allow(clippy::option_option)]
     fn config_for_dump(&self) -> Option<Option<DumpConfigType>>;
 
     #[must_use]

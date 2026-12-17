@@ -4,19 +4,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Database, DatabaseError, DatabaseRequest,
-    api::accounts::{place_ref_value, user_ref_value},
+    api::{
+        accounts::{place_ref_value, user_ref_value},
+        functions,
+    },
     entity::{
         accounts::{AccountPlaceRef, AccountUserRef},
-        restrictions::{RestrictionRow, Rule},
+        restrictions::{BanRule, LimitRule, RestrictionRow, Rule},
     },
     error::ResponseError,
 };
 
 fn rule_value(rule: &Rule) -> convex::Value {
-    let mut obj: std::collections::BTreeMap<String, convex::Value> =
-        std::collections::BTreeMap::new();
+    let mut obj = std::collections::BTreeMap::<String, convex::Value>::new();
     match rule {
-        Rule::Ban { reason, ends_at } => {
+        Rule::Ban(BanRule { reason, ends_at }) => {
             obj.insert("Type".into(), convex::Value::String("ban".into()));
             obj.insert("reason".into(), convex::Value::String(reason.clone()));
             if let Some(ends_at) = ends_at {
@@ -26,7 +28,7 @@ fn rule_value(rule: &Rule) -> convex::Value {
                 );
             }
         }
-        Rule::Limit { count, timeframe } => {
+        Rule::Limit(LimitRule { count, timeframe }) => {
             obj.insert("Type".into(), convex::Value::String("limit".into()));
             obj.insert(
                 "count".into(),
@@ -59,13 +61,13 @@ pub enum RestrictionRemoveResult {
 
 impl Database {
     pub async fn restrictions_list_bans(&self) -> Result<Arc<[RestrictionRow]>, DatabaseError> {
-        DatabaseRequest::named("restrictions:listBans")
+        DatabaseRequest::new(functions::restrictions::LIST_BANS)
             .query(self)
             .await
     }
 
     pub async fn restrictions_list_limits(&self) -> Result<Arc<[RestrictionRow]>, DatabaseError> {
-        DatabaseRequest::named("restrictions:listLimits")
+        DatabaseRequest::new(functions::restrictions::LIST_LIMITS)
             .query(self)
             .await
     }
@@ -78,7 +80,7 @@ impl Database {
         impl futures::stream::Stream<Item = Result<Arc<[RestrictionRow]>, ResponseError>>,
         DatabaseError,
     > {
-        DatabaseRequest::named("restrictions:getAll")
+        DatabaseRequest::new(functions::restrictions::GET_ALL)
             .watch_query(self)
             .await
     }
@@ -89,8 +91,8 @@ impl Database {
         place: Option<&AccountPlaceRef>,
         rule: &Rule,
     ) -> Result<RestrictionCreateInfo, DatabaseError> {
-        let mut req =
-            DatabaseRequest::named("restrictions:create").with_arg("rule", rule_value(rule));
+        let mut req = DatabaseRequest::new(functions::restrictions::CREATE)
+            .with_arg("rule", rule_value(rule));
         if let Some(user) = user {
             req = req.with_arg("user", user_ref_value(user));
         }
@@ -108,7 +110,7 @@ impl Database {
         place: Option<&AccountPlaceRef>,
         rule: &Rule,
     ) -> Result<RestrictionRemoveResult, DatabaseError> {
-        let mut req = DatabaseRequest::named("restrictions:replace")
+        let mut req = DatabaseRequest::new(functions::restrictions::REPLACE)
             .with_arg("id", id.as_ref())
             .with_arg("rule", rule_value(rule));
         if let Some(user) = user {
@@ -124,7 +126,7 @@ impl Database {
         &self,
         id: Arc<str>,
     ) -> Result<RestrictionRemoveResult, DatabaseError> {
-        DatabaseRequest::named("restrictions:remove")
+        DatabaseRequest::new(functions::restrictions::REMOVE)
             .with_arg("id", id.as_ref())
             .mutate(self)
             .await

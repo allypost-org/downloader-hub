@@ -66,5 +66,6 @@ pub struct PeerCommsWorkerTicketFromApiConfig {
         env = "DOWNLOADER_HUB_PEER_COMMS_WORKER_API_KEY",
         required = false
     )]
+    #[debug("[redacted]")]
     pub key: Arc<str>,
 }

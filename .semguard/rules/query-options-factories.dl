@@ -1,0 +1,32 @@
+% Admin SPA queries and mutations come from the `queryOptions` /
+% `mutationOptions` factories in `lib/queries/*`: one place per query key and
+% fetcher, so keys can't drift from their `queryFn` and invalidation can't
+% miss a cache. Components spread a factory (`useQuery({ ...q.list(), ... })`)
+% and refer to keys through it (`q.list().queryKey`, `q.all()`).
+%
+% Outside `lib/queries/` that means no `queryFn` / `mutationFn`, and no
+% `queryKey` spelled as a literal. Add a factory, or say why with
+% `semguard: -query-options-factories`.
+spa_outside_queries(File) :-
+    ts:file(File),
+    startsWith(File, "bins/downloader-admin/frontend/src/"),
+    notStartsWith(File, "bins/downloader-admin/frontend/src/lib/queries/").
+
+% `queryKey: requestQueries.all()`, `queryKey: q.list().queryKey`, `queryKey: key`.
+key_reference_kind(call).
+key_reference_kind(member).
+key_reference_kind(name).
+
+inline_query_option(File, Line) :-
+    ts:property(Obj, Prop, _),
+    matchesRegex(Prop, "^(queryFn|mutationFn)$"),
+    ts:expr(Obj, _, object, _, File, Line),
+    spa_outside_queries(File).
+inline_query_option(File, Line) :-
+    ts:property(Obj, queryKey, Value),
+    ts:expr(Value, _, Kind, _, _, _),
+    !key_reference_kind(Kind),
+    ts:expr(Obj, _, object, _, File, Line),
+    spa_outside_queries(File).
+
+inline_query_option(File, Line)

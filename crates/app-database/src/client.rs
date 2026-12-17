@@ -5,9 +5,11 @@ use convex::{ConvexClient, ConvexClientBuilder, FunctionResult, WebSocketState};
 use futures::StreamExt;
 use tracing::{debug, instrument, trace};
 
-use crate::error::{DatabaseError, ResponseError};
+use crate::error::{ConvexClientError, DatabaseError, ResponseError};
 
+#[derive(derive_more::Debug)]
 pub struct Database {
+    #[debug(skip)]
     client: ConvexClient,
 }
 
@@ -21,7 +23,7 @@ impl Database {
             .with_on_state_change(tx)
             .build()
             .await
-            .map_err(DatabaseError::Init)?;
+            .map_err(|e| DatabaseError::Init(ConvexClientError(e.into())))?;
 
         trace!("Database client created");
 
@@ -30,20 +32,19 @@ impl Database {
             let _span = span.enter();
             debug!("Waiting for database to connect");
             while let Some(state) = rx.recv().await {
-                #[allow(clippy::match_wildcard_for_single_variants)]
                 match state {
                     WebSocketState::Connected => {
                         debug!("Database client connected");
                         break;
                     }
-                    s => {
-                        trace!(?s, "Database state changed");
+                    WebSocketState::Connecting => {
+                        trace!(?state, "Database state changed");
                     }
                 }
             }
         })
         .await
-        .map_err(|e| DatabaseError::FailedToConnect(e.into()))?;
+        .map_err(DatabaseError::FailedToConnect)?;
 
         Ok(Self { client })
     }
@@ -61,7 +62,7 @@ impl Database {
             .clone()
             .query(name, args)
             .await
-            .map_err(DatabaseError::Base)?;
+            .map_err(|e| DatabaseError::Base(ConvexClientError(e.into())))?;
 
         Self::process_db_result(res).map_err(DatabaseError::Response)
     }
@@ -79,7 +80,7 @@ impl Database {
             .clone()
             .mutation(name, args)
             .await
-            .map_err(DatabaseError::Base)?;
+            .map_err(|e| DatabaseError::Base(ConvexClientError(e.into())))?;
 
         Self::process_db_result(res).map_err(DatabaseError::Response)
     }
@@ -96,7 +97,7 @@ impl Database {
             .clone()
             .subscribe(name, args)
             .await
-            .map_err(DatabaseError::Base)
+            .map_err(|e| DatabaseError::Base(ConvexClientError(e.into())))
             .map(|x| x.map(Self::process_db_result))
     }
 }

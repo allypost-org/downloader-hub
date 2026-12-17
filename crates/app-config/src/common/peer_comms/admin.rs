@@ -35,5 +35,6 @@ pub struct PeerCommsAdminApiConfig {
         env = "DOWNLOADER_HUB_PEER_COMMS_ADMIN_API_KEY",
         required = false
     )]
+    #[debug("[redacted]")]
     pub key: Arc<str>,
 }

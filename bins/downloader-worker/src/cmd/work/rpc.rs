@@ -2,13 +2,13 @@ use std::sync::Arc;
 
 use app_peer_comms::{
     IrohEndpointAddr, PeeringEndpoint, irpc,
-    message::v1::central::{
+    message::v1::central::results::{
         add_errors_result::AddErrorsResult, fail_result::FailResult,
         get_work_item_result::GetWorkItemResult,
         move_to_waiting_for_requester_result::MoveToWaitingForRequesterResult,
         take_result::FreeResult, update_status_message_result::UpdateStatusMessageResult,
     },
-    rpc::{AuthenticateError, AuthenticatedClient, request},
+    rpc::{AuthenticateError, AuthenticatedClient, AuthenticatedSession, request},
 };
 
 #[derive(Debug, Clone)]
@@ -47,6 +47,16 @@ impl RefuseReason {
     }
 }
 
+pub struct WorkRequestStatusMessage {
+    pub request_id: Arc<str>,
+    pub message: Arc<str>,
+}
+
+pub struct WorkRequestFailure {
+    pub request_id: Arc<str>,
+    pub reason: Arc<str>,
+}
+
 pub struct RpcClient {
     client: AuthenticatedClient,
 }
@@ -57,19 +67,19 @@ impl RpcClient {
         api_key: Arc<str>,
         central_addr: IrohEndpointAddr,
         capabilities: request::Capabilities,
-    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Self, AuthenticateError> {
         let client = match AuthenticatedClient::connect(
             peering,
             central_addr,
             request::Auth {
                 api_key,
                 capabilities,
-                version: crate::config::Config::app_version().to_string(),
+                version: crate::build_info::VERSION.to_string(),
             },
         )
         .await
         {
-            Ok((client, info)) => {
+            Ok(AuthenticatedSession { client, info }) => {
                 tracing::info!(?info, "irpc session established");
                 client
             }
@@ -80,14 +90,15 @@ impl RpcClient {
                 );
                 std::process::exit(1);
             }
-            Err(AuthenticateError::Transport(e)) => return Err(e.into()),
-            Err(AuthenticateError::Connect(e)) => return Err(e.into()),
+            Err(e @ (AuthenticateError::Transport(_) | AuthenticateError::Connect(_))) => {
+                return Err(e);
+            }
         };
 
         Ok(Self { client })
     }
 
-    pub async fn get_work_item(&self) -> Result<GetWorkItemResult, irpc::Error> {
+    pub async fn work_item(&self) -> Result<GetWorkItemResult, irpc::Error> {
         self.client.rpc(request::GetWorkItem).await
     }
 
@@ -109,11 +120,11 @@ impl RpcClient {
         self.client.rpc(request::Heartbeat).await
     }
 
-    pub async fn get_log_settings(&self) -> Result<request::LogSettingsResult, irpc::Error> {
+    pub async fn log_settings(&self) -> Result<request::LogSettingsResult, irpc::Error> {
         self.client.rpc(request::GetLogSettings).await
     }
 
-    pub async fn get_secrets(&self) -> Result<request::SecretsResult, irpc::Error> {
+    pub async fn secrets(&self) -> Result<request::SecretsResult, irpc::Error> {
         self.client.rpc(request::GetSecrets).await
     }
 
@@ -125,13 +136,12 @@ impl RpcClient {
 
     pub async fn work_request_update_status_message(
         &self,
-        request_id: Arc<str>,
-        message: Arc<str>,
+        update: WorkRequestStatusMessage,
     ) -> Result<UpdateStatusMessageResult, irpc::Error> {
         self.client
             .rpc(request::WorkRequestUpdateStatus {
-                request_id,
-                message,
+                request_id: update.request_id,
+                message: update.message,
             })
             .await
     }
@@ -161,11 +171,13 @@ impl RpcClient {
 
     pub async fn work_request_fail(
         &self,
-        request_id: Arc<str>,
-        reason: Arc<str>,
+        failure: WorkRequestFailure,
     ) -> Result<FailResult, irpc::Error> {
         self.client
-            .rpc(request::WorkRequestFail { request_id, reason })
+            .rpc(request::WorkRequestFail {
+                request_id: failure.request_id,
+                reason: failure.reason,
+            })
             .await
     }
 }

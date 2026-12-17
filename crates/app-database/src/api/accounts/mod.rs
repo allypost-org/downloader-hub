@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Database, DatabaseError, DatabaseRequest,
+    api::functions,
     entity::accounts::{AccountPlace, AccountPlaceRef, AccountUser, AccountUserRef, Platform},
     error::ResponseError,
 };
@@ -33,24 +34,21 @@ fn insert_opt_bool(
 }
 
 pub(crate) fn user_ref_value(r#ref: &AccountUserRef) -> convex::Value {
-    let mut obj: std::collections::BTreeMap<String, convex::Value> =
-        std::collections::BTreeMap::new();
+    let mut obj = std::collections::BTreeMap::<String, convex::Value>::new();
     obj.insert("platform".into(), platform_value(r#ref.platform));
     obj.insert("id".into(), convex::Value::String(r#ref.id.clone()));
     convex::Value::Object(obj)
 }
 
 pub(crate) fn place_ref_value(r#ref: &AccountPlaceRef) -> convex::Value {
-    let mut obj: std::collections::BTreeMap<String, convex::Value> =
-        std::collections::BTreeMap::new();
+    let mut obj = std::collections::BTreeMap::<String, convex::Value>::new();
     obj.insert("platform".into(), platform_value(r#ref.platform));
     obj.insert("id".into(), convex::Value::String(r#ref.id.clone()));
     convex::Value::Object(obj)
 }
 
 fn user_value(user: &AccountUser) -> convex::Value {
-    let mut obj: std::collections::BTreeMap<String, convex::Value> =
-        std::collections::BTreeMap::new();
+    let mut obj = std::collections::BTreeMap::<String, convex::Value>::new();
     obj.insert("platform".into(), platform_value(user.platform));
     obj.insert(
         "platformId".into(),
@@ -63,8 +61,7 @@ fn user_value(user: &AccountUser) -> convex::Value {
 }
 
 fn place_value(place: &AccountPlace) -> convex::Value {
-    let mut obj: std::collections::BTreeMap<String, convex::Value> =
-        std::collections::BTreeMap::new();
+    let mut obj = std::collections::BTreeMap::<String, convex::Value>::new();
     obj.insert("platform".into(), platform_value(place.platform));
     obj.insert(
         "platformId".into(),
@@ -96,7 +93,7 @@ impl Database {
         users: &[AccountUser],
         places: &[AccountPlace],
     ) -> Result<AccountsUpsertResult, DatabaseError> {
-        DatabaseRequest::named("accounts:upsert")
+        DatabaseRequest::new(functions::accounts::UPSERT)
             .with_arg(
                 "users",
                 convex::Value::Array(users.iter().map(user_value).collect()),
@@ -139,13 +136,13 @@ pub struct AccountPlaceInfo {
 
 impl Database {
     pub async fn accounts_list_users(&self) -> Result<Arc<[AccountUserInfo]>, DatabaseError> {
-        DatabaseRequest::named("accounts:listUsers")
+        DatabaseRequest::new(functions::accounts::LIST_USERS)
             .query(self)
             .await
     }
 
     pub async fn accounts_list_places(&self) -> Result<Arc<[AccountPlaceInfo]>, DatabaseError> {
-        DatabaseRequest::named("accounts:listPlaces")
+        DatabaseRequest::new(functions::accounts::LIST_PLACES)
             .query(self)
             .await
     }
@@ -154,7 +151,7 @@ impl Database {
         &self,
         id: &str,
     ) -> Result<Option<AccountUserInfo>, DatabaseError> {
-        DatabaseRequest::named("accounts:getUser")
+        DatabaseRequest::new(functions::accounts::GET_USER)
             .with_arg("id", id)
             .query(self)
             .await
@@ -164,7 +161,7 @@ impl Database {
         &self,
         id: &str,
     ) -> Result<Option<AccountPlaceInfo>, DatabaseError> {
-        DatabaseRequest::named("accounts:getPlace")
+        DatabaseRequest::new(functions::accounts::GET_PLACE)
             .with_arg("id", id)
             .query(self)
             .await
@@ -178,7 +175,7 @@ impl Database {
         impl futures::stream::Stream<Item = Result<AccountStreamSnapshot, ResponseError>>,
         DatabaseError,
     > {
-        DatabaseRequest::named("accounts:getAllForStream")
+        DatabaseRequest::new(functions::accounts::GET_ALL_FOR_STREAM)
             .watch_query(self)
             .await
     }
@@ -271,8 +268,7 @@ impl Database {
         id: &str,
         patch: AccountUserPatch,
     ) -> Result<AccountUpdateResult, DatabaseError> {
-        let mut args: std::collections::BTreeMap<String, convex::Value> =
-            std::collections::BTreeMap::new();
+        let mut args = std::collections::BTreeMap::<String, convex::Value>::new();
         args.insert("id".into(), convex::Value::String(id.to_string()));
         if let Some(v) = patch.username.encoded(|s| convex::Value::String(s.clone())) {
             args.insert("username".into(), v);
@@ -286,7 +282,7 @@ impl Database {
         if let Some(v) = patch.is_bot.encoded(|b| convex::Value::Boolean(*b)) {
             args.insert("isBot".into(), v);
         }
-        DatabaseRequest::named("accounts:updateUser")
+        DatabaseRequest::new(functions::accounts::UPDATE_USER)
             .with_args(args)
             .mutate(self)
             .await
@@ -297,8 +293,7 @@ impl Database {
         id: &str,
         patch: AccountPlacePatch,
     ) -> Result<AccountUpdateResult, DatabaseError> {
-        let mut args: std::collections::BTreeMap<String, convex::Value> =
-            std::collections::BTreeMap::new();
+        let mut args = std::collections::BTreeMap::<String, convex::Value>::new();
         args.insert("id".into(), convex::Value::String(id.to_string()));
         if let Some(v) = patch.kind.encoded(|s| convex::Value::String(s.clone())) {
             args.insert("kind".into(), v);
@@ -315,7 +310,7 @@ impl Database {
         {
             args.insert("parentPlatformId".into(), v);
         }
-        DatabaseRequest::named("accounts:updatePlace")
+        DatabaseRequest::new(functions::accounts::UPDATE_PLACE)
             .with_args(args)
             .mutate(self)
             .await

@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use tracing::trace;
 use url::Url;
 
-use super::{ExtractInfoRequest, ExtractedInfo, Extractor};
-use crate::ActionCtx;
+use super::{ExtractInfoRequest, ExtractedInfo, Extractor, ExtractorError};
+use crate::{ActionCtx, extractors::ImgurError};
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Imgur;
@@ -25,10 +25,14 @@ impl Extractor for Imgur {
         &self,
         ctx: &ActionCtx,
         request: &ExtractInfoRequest,
-    ) -> Result<ExtractedInfo, String> {
+    ) -> Result<ExtractedInfo, ExtractorError> {
         let post_data = get_post_data(ctx, request).await?;
 
-        let media = post_data.media.into_iter().map(|x| x.url);
+        let media = post_data
+            .media
+            .into_iter()
+            .map(|x| Url::parse(&x.url).map_err(ImgurError::MediaUrl))
+            .collect::<Result<Vec<Url>, ImgurError>>()?;
 
         Ok(ExtractedInfo::from_urls(request, media))
     }
@@ -68,21 +72,23 @@ struct ImgurPostMedia {
     url: String,
 }
 
-async fn get_post_data(ctx: &ActionCtx, req: &ExtractInfoRequest) -> Result<ImgurPostData, String> {
+async fn get_post_data(
+    ctx: &ActionCtx,
+    req: &ExtractInfoRequest,
+) -> Result<ImgurPostData, ImgurError> {
     let resp = req
         .as_request_builder(ctx)?
         .send()
         .await
-        .map_err(|e| format!("Failed to send request to imgur: {:?}", e))?
+        .map_err(ImgurError::Send)?
         .text()
         .await
-        .map_err(|e| format!("Failed to get text from imgur response: {:?}", e))?;
+        .map_err(ImgurError::Body)?;
 
     trace!("Got response from imgur");
 
     let script_data = tokio::task::spawn_blocking(move || {
-        let dom = tl::parse(&resp, tl::ParserOptions::default())
-            .map_err(|e| format!("Failed to parse html from imgur: {:?}", e))?;
+        let dom = tl::parse(&resp, tl::ParserOptions::default()).map_err(ImgurError::ParseHtml)?;
         let parser = dom.parser();
 
         trace!("Parsed html from imgur");
@@ -97,10 +103,10 @@ async fn get_post_data(ctx: &ActionCtx, req: &ExtractInfoRequest) -> Result<Imgu
                     .strip_prefix("window.postDataJSON=")
                     .map(ToString::to_string)
             })
-            .ok_or_else(|| "Failed to get script data".to_string())
+            .ok_or(ImgurError::NoScriptData)
     })
     .await
-    .map_err(|e| format!("Failed to get script data from imgur: {:?}", e))??;
+    .map_err(ImgurError::ParseTask)??;
 
     trace!(script_data, "Got script data from imgur");
 
@@ -108,5 +114,5 @@ async fn get_post_data(ctx: &ActionCtx, req: &ExtractInfoRequest) -> Result<Imgu
     serde_json::from_str::<String>(&script_data.replace("\\'", "'"))
         .or_else(|_| serde_json::from_str::<String>(&script_data))
         .and_then(|x| serde_json::from_str::<ImgurPostData>(&x))
-        .map_err(|e| format!("Failed to deserialize script data from imgur: {:?}", e))
+        .map_err(ImgurError::Deserialize)
 }

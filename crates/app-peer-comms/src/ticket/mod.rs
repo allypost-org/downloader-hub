@@ -8,11 +8,12 @@ use url::Url;
 
 pub mod targeted;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(derive_more::Debug, Clone, Serialize, Deserialize)]
 pub struct Ticket {
     pub topic: TopicId,
     pub main: EndpointAddr,
     pub peers: Arc<[EndpointAddr]>,
+    #[debug("{:?}", refresh_url.as_ref().map(Url::as_str))]
     pub refresh_url: Option<Url>,
     pub refresh_token: Option<Arc<str>>,
 }
@@ -104,7 +105,7 @@ pub async fn fetch_join_ticket(
 
     let url = api_url.join("/api/v1/join-ticket")?;
 
-    trace!(target: crate::PeeringEndpoint::trace_span_name(), %url, "Fetching ticket from API");
+    trace!(target: crate::PEERING_TRACE_TARGET, %url, "Fetching ticket from API");
 
     let data = app_requests::Client::builder()
         .build()?
@@ -117,7 +118,7 @@ pub async fn fetch_join_ticket(
         .await?
         .data;
 
-    trace!(target: crate::PeeringEndpoint::trace_span_name(), ?data, "Parsing ticket from API");
+    trace!(target: crate::PEERING_TRACE_TARGET, ?data, "Parsing ticket from API");
 
     Ok(targeted::TargetedTicket::from_str(&data.ticket, target).map(Into::into)?)
 }

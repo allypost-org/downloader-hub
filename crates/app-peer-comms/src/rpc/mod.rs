@@ -5,16 +5,19 @@ use irpc::{
 use serde::{Deserialize, Serialize};
 
 use crate::message::v1::central::{
-    ack_delivery_result::WorkRequestAckResult, add_errors_result::AddErrorsResult,
-    complete_account_refresh_result::CompleteAccountRefreshResult, create_result::CreateResult,
-    fail_delivery_result::WorkRequestFailDeliveryResult, fail_result::FailResult,
-    finish_delivery_result::WorkRequestFinishDeliveryResult, finish_result::FinishResult,
-    get_account_refresh_item_result::GetAccountRefreshItemResult,
-    get_work_item_result::GetWorkItemResult,
-    move_to_waiting_for_requester_result::MoveToWaitingForRequesterResult,
-    release_delivery_result::WorkRequestReleaseDeliveryResult, take_result::FreeResult,
-    update_status_message_result::UpdateStatusMessageResult,
-    work_request_snapshot::WorkRequestSnapshot, work_request_watch_event::WorkRequestWatchEvent,
+    results::{
+        ack_delivery_result::WorkRequestAckResult, add_errors_result::AddErrorsResult,
+        complete_account_refresh_result::CompleteAccountRefreshResult, create_result::CreateResult,
+        fail_delivery_result::WorkRequestFailDeliveryResult, fail_result::FailResult,
+        finish_delivery_result::WorkRequestFinishDeliveryResult, finish_result::FinishResult,
+        get_account_refresh_item_result::GetAccountRefreshItemResult,
+        get_work_item_result::GetWorkItemResult,
+        move_to_waiting_for_requester_result::MoveToWaitingForRequesterResult,
+        release_delivery_result::WorkRequestReleaseDeliveryResult, take_result::FreeResult,
+        update_status_message_result::UpdateStatusMessageResult,
+    },
+    work_request_snapshot::WorkRequestSnapshot,
+    work_request_watch_event::WorkRequestWatchEvent,
 };
 
 pub mod auth_result;
@@ -23,7 +26,7 @@ pub mod request;
 pub mod session;
 
 pub use auth_result::AuthResult;
-pub use client::{AuthenticateError, AuthenticatedClient};
+pub use client::{AuthenticateError, AuthenticatedClient, AuthenticatedSession};
 pub use session::{AuthedInfo, Role, Session};
 
 pub const RPC_ALPN: &[u8] = b"downloader-hub/rpc/1";

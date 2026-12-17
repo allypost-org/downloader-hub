@@ -5,7 +5,7 @@ use tracing::{Instrument, Span, debug, error, info, info_span};
 pub mod tasks;
 
 #[tracing::instrument(name = "cron", skip_all)]
-#[allow(clippy::needless_pass_by_value)]
+#[expect(clippy::needless_pass_by_value)]
 pub fn spawn(conf: common::TaskConfig) {
     info!("Spawning cron tasks");
 

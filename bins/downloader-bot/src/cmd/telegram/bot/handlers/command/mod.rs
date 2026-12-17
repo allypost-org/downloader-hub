@@ -8,7 +8,10 @@ use teloxide::{
 use tracing::{info, trace};
 
 use crate::{
-    cmd::telegram::bot::{BotCommand, TelegramBot, helpers::retried::try_send_to_retrying},
+    cmd::{
+        _common::capabilities::{CapabilityKind, fetch, render},
+        telegram::bot::{BotCommand, TelegramBot, helpers::retried::try_send_to_retrying},
+    },
     peering::rpc::RpcClient,
 };
 
@@ -39,7 +42,6 @@ async fn send_command_message(
     .await
 }
 
-#[allow(clippy::too_many_lines)]
 pub async fn handle_command(
     tg: &Arc<TelegramBot>,
     rpc: &Arc<RpcClient>,
@@ -106,20 +108,29 @@ pub async fn handle_command(
         BotCommand::Ping => {
             send_command_message(tg, msg, "Pong!", None).await?;
         }
-        BotCommand::ListExtractors | BotCommand::ListDownloaders | BotCommand::ListFixers => {
-            use crate::cmd::_common::capabilities::{CapabilityKind, fetch, render};
-            let kind = match command {
-                BotCommand::ListExtractors => CapabilityKind::Extractors,
-                BotCommand::ListDownloaders => CapabilityKind::Downloaders,
-                _ => CapabilityKind::Fixers,
-            };
-            let text = fetch(rpc).await.map_or_else(
-                || "Failed to fetch capabilities from central.".to_string(),
-                |summary| render(kind, &summary),
-            );
-            send_command_message(tg, msg, text, None).await?;
+        BotCommand::ListExtractors => {
+            handle_list_command(tg, rpc, msg, CapabilityKind::Extractors).await?;
+        }
+        BotCommand::ListDownloaders => {
+            handle_list_command(tg, rpc, msg, CapabilityKind::Downloaders).await?;
+        }
+        BotCommand::ListFixers => {
+            handle_list_command(tg, rpc, msg, CapabilityKind::Fixers).await?;
         }
     }
 
     Ok(())
+}
+
+async fn handle_list_command(
+    tg: &Arc<TelegramBot>,
+    rpc: &Arc<RpcClient>,
+    msg: &Message,
+    kind: CapabilityKind,
+) -> ResponseResult<()> {
+    let text = fetch(rpc).await.map_or_else(
+        || "Failed to fetch capabilities from central.".to_string(),
+        |summary| render(kind, &summary),
+    );
+    send_command_message(tg, msg, text, None).await.map(drop)
 }

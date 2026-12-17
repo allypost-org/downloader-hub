@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use app_helpers::file_type::{infer_file_type, mime};
+use app_helpers::fs::file_type::{infer_file_type, mime};
 use futures::{StreamExt, stream::FuturesUnordered};
 use size::Size;
 use teloxide::types::{
@@ -14,20 +14,39 @@ use teloxide::types::{
 use tokio::sync::Mutex;
 use tracing::trace;
 
-type MediaGroup = (Vec<InputMedia>, Vec<PathBuf>);
+#[derive(Debug)]
+pub struct MediaGroup {
+    pub media: Vec<InputMedia>,
+    pub paths: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileGroupFailure {
+    pub path: PathBuf,
+    pub error: String,
+}
+
+#[derive(Debug)]
+pub struct MediaGroups {
+    pub groups: Vec<MediaGroup>,
+    pub failed: Vec<FileGroupFailure>,
+}
 
 #[tracing::instrument(skip_all)]
 pub async fn files_to_input_media_groups<TFiles, TFile>(
     dependency_paths: Arc<app_config::common::ProgramPathConfig>,
     files: TFiles,
     max_size: Size,
-) -> (Vec<MediaGroup>, Vec<(PathBuf, String)>)
+) -> MediaGroups
 where
     TFiles: IntoIterator<Item = TFile> + Send + std::fmt::Debug,
     TFile: AsRef<Path>,
 {
     trace!(?files, "Getting file infos");
-    let (file_info, mut failed) = infos_from_files(dependency_paths, files).await;
+    let FileInfos {
+        infos: file_info,
+        mut failed,
+    } = infos_from_files(dependency_paths, files).await;
     trace!(?file_info, "Got file infos");
 
     trace!("Converting to media files");
@@ -74,12 +93,14 @@ where
             Other,
         }
 
-        let mut groups: HashMap<ChunkGroup, Vec<FileInfoWithMedia>> = HashMap::new();
+        let mut groups = HashMap::<ChunkGroup, Vec<FileInfoWithMedia>>::new();
         for f in media_files {
             let group_name = match f.media {
                 InputMedia::Audio(_) => ChunkGroup::Audio,
                 InputMedia::Document(_) => ChunkGroup::Document,
-                _ => ChunkGroup::Other,
+                InputMedia::Photo(_) | InputMedia::Video(_) | InputMedia::Animation(_) => {
+                    ChunkGroup::Other
+                }
             };
 
             if let Some(group) = groups.get_mut(&group_name) {
@@ -93,24 +114,27 @@ where
     };
     trace!(?chunkable_groups, "Partitioned files");
 
-    let mut res = vec![];
+    let mut groups = Vec::new();
     for group in chunkable_groups {
-        let (chunks, failed_inner) = chunk(group, max_size);
+        let Chunked {
+            groups: chunks,
+            failed: failed_inner,
+        } = chunk(group, max_size);
         failed.extend(failed_inner);
-        res.extend(chunks.into_iter().map(|chunk| {
+        groups.extend(chunks.into_iter().map(|chunk| {
             let paths = chunk
                 .iter()
                 .map(|item| item.file_info.path.clone())
                 .collect();
             let media = chunk.into_iter().map(|item| item.media).collect();
-            (media, paths)
+            MediaGroup { media, paths }
         }));
     }
-    trace!(?res, "Got file groupings");
+    trace!(?groups, "Got file groupings");
 
     trace!(?failed, "Got final failed paths");
 
-    (res, failed)
+    MediaGroups { groups, failed }
 }
 
 #[derive(Debug)]
@@ -154,53 +178,61 @@ struct FileInfoWithMedia {
     media: InputMedia,
 }
 
-fn chunk(
-    items: Vec<FileInfoWithMedia>,
-    max_size: Size,
-) -> (Vec<Vec<FileInfoWithMedia>>, Vec<(PathBuf, String)>) {
-    let mut failed = vec![];
-    let mut res = vec![];
-    let mut res_size = Size::from_const(0);
-    let mut res_item = vec![];
+struct Chunked {
+    groups: Vec<Vec<FileInfoWithMedia>>,
+    failed: Vec<FileGroupFailure>,
+}
+
+fn chunk(items: Vec<FileInfoWithMedia>, max_size: Size) -> Chunked {
+    let mut failed = Vec::new();
+    let mut groups = Vec::new();
+    let mut group_size = Size::from_const(0);
+    let mut group_items = Vec::new();
     for item in items {
         let path = item.file_info.path.clone();
         let size = Size::from_const(item.file_info.metadata.len().cast_signed());
 
-        if res_item.len() >= 10 {
-            res.push(res_item);
-            res_item = vec![];
-            res_size = Size::from_const(0);
+        if group_items.len() >= 10 {
+            groups.push(group_items);
+            group_items = Vec::new();
+            group_size = Size::from_const(0);
         }
 
         if size > max_size {
             trace!(?path, ?size, ?max_size, "File is too large");
-            {
-                failed.push((path, format!("file is too large: {} > {}", size, max_size)));
-            }
+            failed.push(FileGroupFailure {
+                path,
+                error: format!("file is too large: {} > {}", size, max_size),
+            });
             continue;
         }
 
-        if size + res_size > max_size {
-            res.push(res_item);
-            res_size = Size::from_const(0);
-            res_item = vec![];
+        if size + group_size > max_size {
+            groups.push(group_items);
+            group_size = Size::from_const(0);
+            group_items = Vec::new();
         }
 
-        res_item.push(item);
-        res_size += size;
+        group_items.push(item);
+        group_size += size;
     }
 
-    if !res_item.is_empty() {
-        res.push(res_item);
+    if !group_items.is_empty() {
+        groups.push(group_items);
     }
 
-    (res, failed)
+    Chunked { groups, failed }
+}
+
+struct FileInfos {
+    infos: Vec<FileInfo>,
+    failed: Vec<FileGroupFailure>,
 }
 
 async fn infos_from_files<TFiles, TFile>(
     dependency_paths: Arc<app_config::common::ProgramPathConfig>,
     files: TFiles,
-) -> (Vec<FileInfo>, Vec<(PathBuf, String)>)
+) -> FileInfos
 where
     TFiles: IntoIterator<Item = TFile>,
     TFile: AsRef<Path>,
@@ -227,12 +259,10 @@ where
                     Ok(meta) => Some(meta),
                     Err(e) => {
                         trace!(?e, "Failed to get metadata for file");
-                        {
-                            failed.lock().await.push((
-                                file_path.clone(),
-                                "failed to get metadata for file".to_string(),
-                            ));
-                        }
+                        failed.lock().await.push(FileGroupFailure {
+                            path: file_path.clone(),
+                            error: "failed to get metadata for file".to_string(),
+                        });
 
                         None
                     }
@@ -271,5 +301,5 @@ where
 
     let failed = failed.lock().await.iter().cloned().collect();
 
-    (infos, failed)
+    FileInfos { infos, failed }
 }

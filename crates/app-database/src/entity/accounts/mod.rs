@@ -17,14 +17,18 @@ impl Platform {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("unknown platform: {0}")]
+pub struct UnknownPlatform(String);
+
 impl std::str::FromStr for Platform {
-    type Err = String;
+    type Err = UnknownPlatform;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "telegram" => Ok(Self::Telegram),
             "discord" => Ok(Self::Discord),
-            other => Err(format!("unknown platform: {other}")),
+            other => Err(UnknownPlatform(other.to_string())),
         }
     }
 }

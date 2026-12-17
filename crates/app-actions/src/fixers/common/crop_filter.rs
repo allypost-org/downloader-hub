@@ -1,15 +1,16 @@
 use std::{fmt::Display, path::PathBuf, process::Stdio};
 
-use app_helpers::ffprobe;
-use thiserror::Error;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::Command,
 };
 use tracing::{debug, trace};
 
-use super::{FixerError, FixerReturn, command::CmdError};
-use crate::{ActionCtx, fixers::IntoFixerReturn};
+use super::{
+    command::{CmdError, FailedCommandStatus},
+    fix_failure::CropError,
+};
+use crate::ActionCtx;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CropFilter {
@@ -72,36 +73,6 @@ impl Display for CropFilter {
             x = self.x,
             y = self.y
         )
-    }
-}
-
-#[derive(Debug, Error)]
-pub enum CropError {
-    #[error("Invalid path: {0:?}")]
-    InvalidPath(PathBuf, String),
-    #[error(transparent)]
-    FfProbeError(#[from] ffprobe::FfProbeError),
-    #[error(transparent)]
-    CommandError(#[from] CmdError),
-    #[error("Failed to get width and height of media")]
-    NoDimensions(PathBuf),
-    #[error("Failed to get file {0} from {1:?}")]
-    NoFilePart(String, PathBuf),
-    #[error("No filters found for {0:?}")]
-    NoFilters(PathBuf),
-    #[error("Failed to create temp dir")]
-    TempDirError(std::io::Error),
-}
-
-impl From<CropError> for FixerError {
-    fn from(val: CropError) -> Self {
-        Self::FailedFix(val.into())
-    }
-}
-
-impl IntoFixerReturn for CropError {
-    fn into_fixer_return(self) -> FixerReturn {
-        Err(FixerError::FailedFix(self.into()))
     }
 }
 
@@ -206,8 +177,10 @@ async fn generate_crop_filter_for_files(
         Ok(filter)
     } else {
         Err(CropError::CommandError(CmdError::FailedStatus(
-            format!("Command exited with non-zero exit code, {:?}", res),
-            res,
+            FailedCommandStatus {
+                command: format!("Command exited with non-zero exit code, {:?}", res),
+                status: res,
+            },
         )))
     }
 }

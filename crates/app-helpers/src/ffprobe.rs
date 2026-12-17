@@ -111,13 +111,7 @@ pub struct FfprobeConfig {
     count_frames: bool,
 }
 
-impl FfprobeConfig {
-    #[must_use]
-    pub const fn builder() -> ConfigBuilder {
-        ConfigBuilder::new()
-    }
-}
-
+#[derive(Debug)]
 pub struct ConfigBuilder {
     config: FfprobeConfig,
 }
@@ -236,14 +230,14 @@ pub struct Stream {
 }
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 // Allowed to prevent having to break compatibility of float fields are added.
-#[allow(clippy::derive_partial_eq_without_eq)]
+#[expect(clippy::derive_partial_eq_without_eq)]
 pub struct SideData {
     pub side_data_type: String,
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 // Allowed to prevent having to break compatibility of float fields are added.
-#[allow(clippy::derive_partial_eq_without_eq)]
+#[expect(clippy::derive_partial_eq_without_eq)]
 pub struct Disposition {
     pub default: i64,
     pub dub: i64,
@@ -261,7 +255,7 @@ pub struct Disposition {
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 // Allowed to prevent having to break compatibility of float fields are added.
-#[allow(clippy::derive_partial_eq_without_eq)]
+#[expect(clippy::derive_partial_eq_without_eq)]
 pub struct StreamTags {
     pub language: Option<String>,
     pub creation_time: Option<String>,
@@ -302,13 +296,13 @@ impl Format {
     /// Will return [`None`] if no duration is available, or if parsing fails.
     /// See [`Self::try_get_duration`] for a method that returns an error.
     #[must_use]
-    pub fn get_duration(&self) -> Option<time::Duration> {
+    pub fn duration(&self) -> Option<time::Duration> {
         self.try_get_duration()?.ok()
     }
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[allow(clippy::derive_partial_eq_without_eq)]
+#[expect(clippy::derive_partial_eq_without_eq)]
 pub struct FormatTags {
     #[serde(rename = "WMFSDKNeeded")]
     pub wmf_sdk_needed: Option<String>,

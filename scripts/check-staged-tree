@@ -20,10 +20,10 @@ staged() {
     git diff --cached --name-only --no-renames --diff-filter=ACMRD
 }
 
-# besides sources and manifests, fmt-check and clippy read these; a change to
-# any of them can alter what the checks prove, so they trigger too
+# besides sources and manifests, fmt-check, clippy and semguard read these; a
+# change to any of them can alter what the checks prove, so they trigger too
 case $mode in
-    cargo) staged | grep -qE '\.rs$|Cargo\.(toml|lock)$|^\.cargo/config\.toml$|^rust-toolchain\.toml$|^rustfmt\.toml$|^justfile$|^hk\.pkl$|^scripts/' || exit 0 ;;
+    cargo) staged | grep -qE '\.rs$|Cargo\.(toml|lock)$|^\.cargo/config\.toml$|^rust-toolchain\.toml$|^rustfmt\.toml$|^justfile$|^hk\.pkl$|^semguard\.toml$|^\.semguard/|^scripts/' || exit 0 ;;
     frontend) staged | grep -q '^bins/downloader-admin/frontend/' || exit 0 ;;
     convex) staged | grep -qE '^crates/app-database/convex/|^crates/app-database/package\.json$' || exit 0 ;;
 esac

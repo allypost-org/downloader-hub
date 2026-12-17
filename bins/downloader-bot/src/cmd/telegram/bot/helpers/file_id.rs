@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use app_helpers::{file_type::mime, id::time_thread_id};
+use app_helpers::{fs::file_type::mime, id::time_thread_id};
 use teloxide::{
     net::Download,
     prelude::Requester,
@@ -11,6 +11,18 @@ use tracing::{debug, trace};
 
 use crate::cmd::telegram::bot::TelegramBot;
 
+#[derive(Debug, thiserror::Error)]
+pub enum FileDownloadError {
+    #[error("Error while getting file: {0:?}")]
+    GetFile(#[source] teloxide::RequestError),
+    #[error("Error while creating file: {0:?}")]
+    CreateFile(#[source] std::io::Error),
+    #[error("Error while downloading file: {0:?}")]
+    Download(#[source] teloxide::DownloadError),
+    #[error("Error while syncing file: {0:?}")]
+    Sync(#[source] std::io::Error),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FileId(String);
 
@@ -20,7 +32,11 @@ impl FileId {
     }
 
     #[tracing::instrument(name = "tg-download", skip(tg))]
-    pub async fn download(&self, tg: &TelegramBot, download_dir: &Path) -> Result<PathBuf, String> {
+    pub async fn download(
+        &self,
+        tg: &TelegramBot,
+        download_dir: &Path,
+    ) -> Result<PathBuf, FileDownloadError> {
         debug!("Downloading file from telegram");
 
         let file_id = teloxide::types::FileId::from(self.0.clone());
@@ -29,7 +45,7 @@ impl FileId {
             .bot()
             .get_file(file_id.clone())
             .await
-            .map_err(|e| format!("Error while getting file: {e:?}"))?;
+            .map_err(FileDownloadError::GetFile)?;
 
         trace!(?f, "Got file");
 
@@ -46,18 +62,16 @@ impl FileId {
 
         let mut file = File::create(&download_file_path)
             .await
-            .map_err(|e| format!("Error while creating file: {e:?}"))?;
+            .map_err(FileDownloadError::CreateFile)?;
 
         tg.bot()
             .download_file(&f.path, &mut file)
             .await
-            .map_err(|e| format!("Error while downloading file: {e:?}"))?;
+            .map_err(FileDownloadError::Download)?;
 
         trace!("Downloaded file: {:?}", file);
 
-        file.sync_all()
-            .await
-            .map_err(|e| format!("Error while syncing file: {e:?}"))?;
+        file.sync_all().await.map_err(FileDownloadError::Sync)?;
 
         trace!("Finished syncing file");
 
@@ -94,9 +108,8 @@ impl TryFrom<&Message> for FileId {
     fn try_from(value: &Message) -> Result<Self, Self::Error> {
         let px = |x: &PhotoSize| u64::from(x.width) * u64::from(x.height);
 
-        let msg_data = match &value.kind {
-            MessageKind::Common(x) => x,
-            _ => return Err(FileIdError::UnknownMessageKind),
+        let MessageKind::Common(msg_data) = &value.kind else {
+            return Err(FileIdError::UnknownMessageKind);
         };
 
         match &msg_data.media_kind {
@@ -131,7 +144,19 @@ impl TryFrom<&Message> for FileId {
 
                 Ok(x.document.file.id.clone())
             }
-            _ => Err(FileIdError::UnsupportedMediaKind),
+            MediaKind::Contact(_)
+            | MediaKind::PaidMedia(_)
+            | MediaKind::Game(_)
+            | MediaKind::Venue(_)
+            | MediaKind::Location(_)
+            | MediaKind::Poll(_)
+            | MediaKind::Checklist(_)
+            | MediaKind::Sticker(_)
+            | MediaKind::Story(_)
+            | MediaKind::Text(_)
+            | MediaKind::Voice(_)
+            | MediaKind::Photo(_)
+            | MediaKind::Migration(_) => Err(FileIdError::UnsupportedMediaKind),
         }
         .map(Into::into)
     }

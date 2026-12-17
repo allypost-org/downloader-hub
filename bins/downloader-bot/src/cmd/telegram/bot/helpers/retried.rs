@@ -51,71 +51,8 @@ impl OutboundLimiter {
 
     async fn acquire(&self, chat_id: ChatId) {
         loop {
-            let wait_until = {
-                let now = Instant::now();
-                let second_ago = now - Duration::from_secs(1);
-                let minute_ago = now - Duration::from_mins(1);
-                let mut state = self.state.lock().await;
-                let RateState {
-                    global_recent,
-                    chats,
-                } = &mut *state;
-
-                while global_recent
-                    .front()
-                    .is_some_and(|sent| *sent <= second_ago)
-                {
-                    global_recent.pop_front();
-                }
-                chats.retain(|_, chat| {
-                    while chat.recent.front().is_some_and(|sent| *sent <= minute_ago) {
-                        chat.recent.pop_front();
-                    }
-                    !chat.recent.is_empty() || chat.blocked_until.is_some_and(|until| until > now)
-                });
-
-                let global_wait = (global_recent.len() >= GLOBAL_PER_SECOND)
-                    .then(|| global_recent.front().copied())
-                    .flatten()
-                    .map(|sent| sent + Duration::from_secs(1));
-
-                let chat = chats.entry(chat_id).or_default();
-                while chat.recent.front().is_some_and(|sent| *sent <= minute_ago) {
-                    chat.recent.pop_front();
-                }
-
-                let sent_last_second = chat
-                    .recent
-                    .iter()
-                    .rev()
-                    .take_while(|sent| **sent > second_ago)
-                    .count();
-                let second_wait = (sent_last_second >= CHAT_PER_SECOND)
-                    .then(|| chat.recent.back().copied())
-                    .flatten()
-                    .map(|sent| sent + Duration::from_secs(1));
-                let minute_wait = (chat.recent.len() >= CHAT_PER_MINUTE)
-                    .then(|| chat.recent.front().copied())
-                    .flatten()
-                    .map(|sent| sent + Duration::from_mins(1));
-
-                let wait_until = [global_wait, second_wait, minute_wait, chat.blocked_until]
-                    .into_iter()
-                    .flatten()
-                    .max();
-
-                let wait_until = if wait_until.is_some_and(|until| until > now) {
-                    wait_until
-                } else {
-                    global_recent.push_back(now);
-                    chat.recent.push_back(now);
-                    None
-                };
-                drop(state);
-                wait_until
-            };
-
-            let Some(wait_until) = wait_until else {
+            let now = Instant::now();
+            let Some(wait_until) = self.wait_slot(chat_id, now).await else {
                 return;
             };
             trace!(
@@ -142,6 +79,61 @@ impl OutboundLimiter {
             );
             sleep_until(wait_until).await;
         }
+    }
+
+    /// Reserve a send slot for `chat_id`, or return when the next slot frees.
+    async fn wait_slot(&self, chat_id: ChatId, now: Instant) -> Option<Instant> {
+        let second_ago = now - Duration::from_secs(1);
+        let minute_ago = now - Duration::from_mins(1);
+        let mut state = self.state.lock().await;
+        let RateState {
+            global_recent,
+            chats,
+        } = &mut *state;
+
+        global_recent.retain(|sent| *sent > second_ago);
+        chats.retain(|_, chat| {
+            chat.recent.retain(|sent| *sent > minute_ago);
+            !chat.recent.is_empty() || chat.blocked_until.is_some_and(|until| until > now)
+        });
+
+        let global_wait = (global_recent.len() >= GLOBAL_PER_SECOND)
+            .then(|| global_recent.front().copied())
+            .flatten()
+            .map(|sent| sent + Duration::from_secs(1));
+
+        let chat = chats.entry(chat_id).or_default();
+        chat.recent.retain(|sent| *sent > minute_ago);
+
+        let sent_last_second = chat
+            .recent
+            .iter()
+            .rev()
+            .take_while(|sent| **sent > second_ago)
+            .count();
+        let second_wait = (sent_last_second >= CHAT_PER_SECOND)
+            .then(|| chat.recent.back().copied())
+            .flatten()
+            .map(|sent| sent + Duration::from_secs(1));
+        let minute_wait = (chat.recent.len() >= CHAT_PER_MINUTE)
+            .then(|| chat.recent.front().copied())
+            .flatten()
+            .map(|sent| sent + Duration::from_mins(1));
+
+        let wait_until = [global_wait, second_wait, minute_wait, chat.blocked_until]
+            .into_iter()
+            .flatten()
+            .max();
+
+        let wait_until = if wait_until.is_some_and(|until| until > now) {
+            wait_until
+        } else {
+            global_recent.push_back(now);
+            chat.recent.push_back(now);
+            None
+        };
+        drop(state);
+        wait_until
     }
 
     async fn defer_chat(&self, chat_id: ChatId, duration: Duration) {

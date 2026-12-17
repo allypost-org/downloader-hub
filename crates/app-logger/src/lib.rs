@@ -21,18 +21,33 @@ use file_fields::{FileFields, JsonFileFields};
 type StderrWriter = fn() -> std::io::Stderr;
 type FileWriterFn = Box<dyn Fn() -> MaybeFileWriter + Send + Sync>;
 
+#[derive(Debug, thiserror::Error)]
+pub enum LogFilterError {
+    #[error("log filter cannot be empty")]
+    Empty,
+    #[error(transparent)]
+    Parse(#[from] tracing_subscriber::filter::ParseError),
+    #[error("Failed to set log level: {0:?}")]
+    Reload(#[from] tracing_subscriber::reload::Error),
+    #[error("failed to clone current log level")]
+    CloneCurrent,
+}
+
+type ApplyFilterFn = Box<dyn Fn(EnvFilter) -> Result<(), LogFilterError> + Send + Sync>;
+type CurrentFilterFn = Box<dyn Fn() -> Result<EnvFilter, LogFilterError> + Send + Sync>;
+
 struct ReloadBridge {
-    apply: Box<dyn Fn(EnvFilter) -> Result<(), String> + Send + Sync>,
-    current: Box<dyn Fn() -> Result<EnvFilter, String> + Send + Sync>,
+    apply: ApplyFilterFn,
+    current: CurrentFilterFn,
     initial: EnvFilter,
 }
 
 impl ReloadBridge {
-    fn set_filter(&self, filter: EnvFilter) -> Result<(), String> {
+    fn set_filter(&self, filter: EnvFilter) -> Result<(), LogFilterError> {
         (self.apply)(filter)
     }
 
-    fn current_filter(&self) -> Result<EnvFilter, String> {
+    fn current_filter(&self) -> Result<EnvFilter, LogFilterError> {
         (self.current)()
     }
 }
@@ -40,6 +55,12 @@ impl ReloadBridge {
 static CONSOLE_RELOAD_HANDLE: OnceLock<ReloadBridge> = OnceLock::new();
 static FILE_RELOAD_HANDLE: OnceLock<ReloadBridge> = OnceLock::new();
 static FILE_GUARD: OnceLock<WorkerGuard> = OnceLock::new();
+
+#[derive(Debug, Clone)]
+pub struct ComponentLevel {
+    pub name: &'static str,
+    pub level: Level,
+}
 
 pub const COMPONENT_LEVELS: &[(&str, Level)] = &[
     // Binaries
@@ -64,11 +85,6 @@ pub struct LogFilterSettings {
 }
 
 impl LogOptions {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     #[must_use]
     pub fn with_log_file(mut self, log_file: Option<PathBuf>) -> Self {
         self.log_file = log_file;
@@ -127,8 +143,8 @@ pub fn init_with_options(options: LogOptions) {
 
 pub fn init_with<T, U>(levels: T, file_levels: U, options: LogOptions)
 where
-    T: IntoIterator<Item = (&'static str, Level)>,
-    U: IntoIterator<Item = (&'static str, Level)>,
+    T: IntoIterator<Item = ComponentLevel>,
+    U: IntoIterator<Item = ComponentLevel>,
 {
     let console_env_filter =
         build_env_filter(levels, options.log_level, "DOWNLOADER_HUB_LOG_LEVEL", None);
@@ -139,6 +155,10 @@ where
         Some("DOWNLOADER_HUB_LOG_LEVEL"),
     );
     let writer_fn = build_file_writer(options.log_file);
+    let filters = LogFilters {
+        console: console_env_filter,
+        file: file_env_filter,
+    };
 
     match options.console_format {
         LogFormat::Json => {
@@ -155,8 +175,7 @@ where
                         .with_ansi(false)
                         .fmt_fields(JsonFileFields)
                         .with_writer(writer_fn),
-                    console_env_filter,
-                    file_env_filter,
+                    filters,
                 ),
                 LogFormat::Plain | LogFormat::Pretty => finish_init(
                     stderr_layer,
@@ -164,8 +183,7 @@ where
                         .with_ansi(false)
                         .fmt_fields(FileFields)
                         .with_writer(writer_fn),
-                    console_env_filter,
-                    file_env_filter,
+                    filters,
                 ),
             }
         }
@@ -182,8 +200,7 @@ where
                         .with_ansi(false)
                         .fmt_fields(JsonFileFields)
                         .with_writer(writer_fn),
-                    console_env_filter,
-                    file_env_filter,
+                    filters,
                 ),
                 LogFormat::Plain | LogFormat::Pretty => finish_init(
                     stderr_layer,
@@ -191,8 +208,7 @@ where
                         .with_ansi(false)
                         .fmt_fields(FileFields)
                         .with_writer(writer_fn),
-                    console_env_filter,
-                    file_env_filter,
+                    filters,
                 ),
             }
         }
@@ -209,8 +225,7 @@ where
                         .with_ansi(false)
                         .fmt_fields(JsonFileFields)
                         .with_writer(writer_fn),
-                    console_env_filter,
-                    file_env_filter,
+                    filters,
                 ),
                 LogFormat::Plain | LogFormat::Pretty => finish_init(
                     stderr_layer,
@@ -218,20 +233,20 @@ where
                         .with_ansi(false)
                         .fmt_fields(FileFields)
                         .with_writer(writer_fn),
-                    console_env_filter,
-                    file_env_filter,
+                    filters,
                 ),
             }
         }
     }
 }
 
-fn finish_init<S, F>(
-    stderr_layer: S,
-    file_layer: F,
-    console_filter: EnvFilter,
-    file_filter: EnvFilter,
-) where
+struct LogFilters {
+    console: EnvFilter,
+    file: EnvFilter,
+}
+
+fn finish_init<S, F>(stderr_layer: S, file_layer: F, filters: LogFilters)
+where
     S: Layer<Registry> + Send + Sync + 'static,
     F: Layer<
             tracing_subscriber::layer::Layered<
@@ -246,12 +261,12 @@ fn finish_init<S, F>(
         + Sync
         + 'static,
 {
-    let initial_console_filter = console_filter.clone();
-    let (console_filter, console_handle) = tracing_subscriber::reload::Layer::new(console_filter);
+    let initial_console_filter = filters.console.clone();
+    let (console_filter, console_handle) = tracing_subscriber::reload::Layer::new(filters.console);
     let stderr_filtered = stderr_layer.with_filter(console_filter);
 
-    let initial_file_filter = file_filter.clone();
-    let (file_filter, file_handle) = tracing_subscriber::reload::Layer::new(file_filter);
+    let initial_file_filter = filters.file.clone();
+    let (file_filter, file_handle) = tracing_subscriber::reload::Layer::new(filters.file);
     let file_filtered = file_layer.with_filter(file_filter);
 
     let console_modify = console_handle.clone();
@@ -263,12 +278,12 @@ fn finish_init<S, F>(
             Box::new(move |filter| {
                 console_modify
                     .modify(|current| *current = filter)
-                    .map_err(|e| format!("Failed to set log level: {e:?}"))
+                    .map_err(LogFilterError::from)
             }),
             Box::new(move || {
                 console_handle
                     .clone_current()
-                    .ok_or_else(|| "Failed to clone current log level".to_string())
+                    .ok_or(LogFilterError::CloneCurrent)
             }),
             initial_console_filter,
         ),
@@ -280,12 +295,12 @@ fn finish_init<S, F>(
             Box::new(move |filter| {
                 file_modify
                     .modify(|current| *current = filter)
-                    .map_err(|e| format!("Failed to set log level: {e:?}"))
+                    .map_err(LogFilterError::from)
             }),
             Box::new(move || {
                 file_handle
                     .clone_current()
-                    .ok_or_else(|| "Failed to clone current log level".to_string())
+                    .ok_or(LogFilterError::CloneCurrent)
             }),
             initial_file_filter,
         ),
@@ -301,8 +316,8 @@ fn finish_init<S, F>(
 
 fn store_reload_handle(
     cell: &OnceLock<ReloadBridge>,
-    apply: Box<dyn Fn(EnvFilter) -> Result<(), String> + Send + Sync>,
-    current: Box<dyn Fn() -> Result<EnvFilter, String> + Send + Sync>,
+    apply: ApplyFilterFn,
+    current: CurrentFilterFn,
     initial: EnvFilter,
 ) -> bool {
     cell.set(ReloadBridge {
@@ -313,13 +328,20 @@ fn store_reload_handle(
     .is_ok()
 }
 
-fn build_levels(level: Option<Level>) -> Vec<(&'static str, Level)> {
+fn build_levels(level: Option<Level>) -> Vec<ComponentLevel> {
     level.map_or_else(
-        || COMPONENT_LEVELS.to_vec(),
+        || {
+            COMPONENT_LEVELS
+                .iter()
+                .copied()
+                .map(|(name, level)| ComponentLevel { name, level })
+                .collect::<Vec<_>>()
+        },
         |level| {
             COMPONENT_LEVELS
                 .iter()
-                .map(|(k, _v)| (k.to_owned(), level))
+                .copied()
+                .map(|(name, _)| ComponentLevel { name, level })
                 .collect::<Vec<_>>()
         },
     )
@@ -332,15 +354,15 @@ fn build_env_filter<T>(
     fallback_env_var: Option<&str>,
 ) -> EnvFilter
 where
-    T: IntoIterator<Item = (&'static str, Level)>,
+    T: IntoIterator<Item = ComponentLevel>,
 {
     let default_levels = levels
         .into_iter()
-        .map(|(k, v)| {
-            if k.is_empty() {
-                v.to_string()
+        .map(|ComponentLevel { name, level }| {
+            if name.is_empty() {
+                level.to_string()
             } else {
-                format!("{}={}", k, v)
+                format!("{}={}", name, level)
             }
         })
         .collect::<Vec<_>>()
@@ -412,7 +434,7 @@ fn build_file_writer(log_file: Option<PathBuf>) -> FileWriterFn {
     Box::new(move || file_writer.clone())
 }
 
-pub fn set_log_level(log_level: &str) -> Result<(), Box<dyn std::error::Error>> {
+pub fn set_log_level(log_level: &str) -> Result<(), LogFilterError> {
     set_filter(
         CONSOLE_RELOAD_HANDLE
             .get()
@@ -421,7 +443,7 @@ pub fn set_log_level(log_level: &str) -> Result<(), Box<dyn std::error::Error>> 
     )
 }
 
-pub fn set_file_log_level(log_level: &str) -> Result<(), Box<dyn std::error::Error>> {
+pub fn set_file_log_level(log_level: &str) -> Result<(), LogFilterError> {
     set_filter(
         FILE_RELOAD_HANDLE
             .get()
@@ -430,19 +452,15 @@ pub fn set_file_log_level(log_level: &str) -> Result<(), Box<dyn std::error::Err
     )
 }
 
-fn set_filter(handle: &ReloadBridge, log_level: &str) -> Result<(), Box<dyn std::error::Error>> {
-    handle
-        .set_filter(parse_filter(log_level)?)
-        .map_err(std::convert::Into::into)
+fn set_filter(handle: &ReloadBridge, log_level: &str) -> Result<(), LogFilterError> {
+    handle.set_filter(parse_filter(log_level)?)
 }
 
-pub fn validate_filter(filter: &str) -> Result<(), Box<dyn std::error::Error>> {
+pub fn validate_filter(filter: &str) -> Result<(), LogFilterError> {
     parse_filter(filter).map(|_| ())
 }
 
-pub fn apply_log_filter_settings(
-    settings: &LogFilterSettings,
-) -> Result<(), Box<dyn std::error::Error>> {
+pub fn apply_log_filter_settings(settings: &LogFilterSettings) -> Result<(), LogFilterError> {
     let console_handle = CONSOLE_RELOAD_HANDLE
         .get()
         .expect("Logger was not initialized");
@@ -465,26 +483,24 @@ pub fn apply_log_filter_settings(
 
     let previous_console = console_handle.current_filter()?;
     let previous_file = file_handle.current_filter()?;
-    if let Err(error) = console_handle.set_filter(console) {
-        return Err(error.into());
-    }
+    console_handle.set_filter(console)?;
     if let Err(error) = file_handle.set_filter(file) {
         _ = console_handle.set_filter(previous_console);
         _ = file_handle.set_filter(previous_file);
-        return Err(error.into());
+        return Err(error);
     }
 
     Ok(())
 }
 
-fn parse_filter(filter: &str) -> Result<EnvFilter, Box<dyn std::error::Error>> {
+fn parse_filter(filter: &str) -> Result<EnvFilter, LogFilterError> {
     if filter.trim().is_empty() {
-        return Err("log filter cannot be empty".into());
+        return Err(LogFilterError::Empty);
     }
-    EnvFilter::try_new(filter).map_err(Into::into)
+    Ok(EnvFilter::try_new(filter)?)
 }
 
-pub fn update_log_level(log_level: &str) -> Result<(), Box<dyn std::error::Error>> {
+pub fn update_log_level(log_level: &str) -> Result<(), LogFilterError> {
     update_filter(
         CONSOLE_RELOAD_HANDLE
             .get()
@@ -493,7 +509,7 @@ pub fn update_log_level(log_level: &str) -> Result<(), Box<dyn std::error::Error
     )
 }
 
-pub fn update_file_log_level(log_level: &str) -> Result<(), Box<dyn std::error::Error>> {
+pub fn update_file_log_level(log_level: &str) -> Result<(), LogFilterError> {
     update_filter(
         FILE_RELOAD_HANDLE
             .get()
@@ -502,7 +518,7 @@ pub fn update_file_log_level(log_level: &str) -> Result<(), Box<dyn std::error::
     )
 }
 
-fn update_filter(handle: &ReloadBridge, log_level: &str) -> Result<(), Box<dyn std::error::Error>> {
+fn update_filter(handle: &ReloadBridge, log_level: &str) -> Result<(), LogFilterError> {
     debug!(?log_level, "Updating log level");
 
     let default_levels = COMPONENT_LEVELS.iter().map(|(k, v)| {

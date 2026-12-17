@@ -5,10 +5,10 @@ use ipnet::{Ipv4Net, Ipv6Net};
 use iprange::IpRange;
 use url::Url;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(derive_more::Debug, thiserror::Error)]
 pub enum UrlIpValidationError {
     #[error("Invalid URL: {0}")]
-    InvalidUrl(Url),
+    InvalidUrl(#[debug("{:?}", _0.as_str())] Url),
 
     #[error("URL parse error: {0}")]
     UrlParse(url::ParseError),

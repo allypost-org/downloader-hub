@@ -186,20 +186,35 @@ export type CreateRestrictionBody = {
       };
 };
 
-async function request<T>(
-  method: string,
-  path: string,
-  body?: unknown,
-): Promise<T> {
+const DEFAULT_TIMEOUT_MS = 30_000;
+
+interface SendOptions {
+  body?: unknown;
+  timeoutMs?: number;
+}
+
+// The only `fetch` in the SPA (`no-plain-fetch`): components reach the API
+// through the `queryOptions` / `mutationOptions` factories in `@/lib/queries/*`.
+function send(method: string, path: string, opts: SendOptions = {}): Promise<Response> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (method !== "GET") {
     headers["X-Downloader-Hub"] = btoa(String(Math.floor(Date.now() / 1000)));
   }
-  const init: RequestInit = { method, headers, credentials: "same-origin" };
-  if (body !== undefined) {
-    init.body = JSON.stringify(body);
-  }
-  const res = await fetch(`/api/admin${path}`, init);
+  return fetch(`/api/admin${path}`, {
+    method,
+    headers,
+    credentials: "same-origin",
+    body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+    signal: AbortSignal.timeout(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+  });
+}
+
+export async function request<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<T> {
+  const res = await send(method, path, { body });
   const text = await res.text();
   let json: unknown = null;
   if (text) {
@@ -222,157 +237,44 @@ async function request<T>(
   return json as T;
 }
 
+export function isEnvelopeError(e: unknown): e is EnvelopeError {
+  return e instanceof Error && typeof (e as Partial<EnvelopeError>).status === "number";
+}
+
 function makeError(status: number, message: string): EnvelopeError {
   const err = new Error(message) as EnvelopeError;
   err.status = status;
   return err;
 }
 
-export const api = {
-  login: (token: string) =>
-    request<MeResponse>("POST", "/auth/login", { token }),
+export interface SetSecretBody {
+  name: string;
+  value: string;
+  allowedUsers?: AccountRef[];
+  allowedPlaces?: AccountRef[];
+}
+
+export interface CreateAuthedBody {
+  name: string;
+  for: "worker" | "bot" | "admin";
+  readonly: boolean;
+  onlyTagged?: string[];
+  expiresAt?: number;
+}
+
+export interface LogSettingsBody {
+  console: string | null;
+  file: string | null;
+}
+
+export async function requestText(path: string, timeoutMs?: number): Promise<string> {
+  const res = await send("GET", path, { timeoutMs });
+  return res.text();
+}
+
+// Session calls for the auth store; cached server data goes through `@/lib/queries/*`.
+export const auth = {
+  login: (token: string) => request<MeResponse>("POST", "/auth/login", { token }),
   logout: () => request<{ loggedOut: boolean }>("POST", "/auth/logout"),
   me: () => request<MeResponse>("GET", "/auth/me"),
-
-  requestCounts: () => request<RequestCounts>("GET", "/requests/counts"),
-  listRequests: (
-    status: RequestStatusType,
-    opts?: { limit?: number; cursor?: string },
-  ) => {
-    const params = new URLSearchParams({ status });
-    if (opts?.limit) params.set("limit", String(opts.limit));
-    if (opts?.cursor) params.set("cursor", opts.cursor);
-    return request<RequestsByStatusPage>(
-      "GET",
-      `/requests?${params.toString()}`,
-    );
-  },
-  listRequestsByUser: (
-    platform: AccountPlatform,
-    id: string,
-    opts?: { status?: RequestStatusType; limit?: number; cursor?: string },
-  ) => {
-    const params = new URLSearchParams({ platform, id });
-    if (opts?.status) params.set("status", opts.status);
-    if (opts?.limit) params.set("limit", String(opts.limit));
-    if (opts?.cursor) params.set("cursor", opts.cursor);
-    return request<RequestsByStatusPage>(
-      "GET",
-      `/requests/by-user?${params.toString()}`,
-    );
-  },
-  listRequestsByPlace: (
-    platform: AccountPlatform,
-    id: string,
-    opts?: { status?: RequestStatusType; limit?: number; cursor?: string },
-  ) => {
-    const params = new URLSearchParams({ platform, id });
-    if (opts?.status) params.set("status", opts.status);
-    if (opts?.limit) params.set("limit", String(opts.limit));
-    if (opts?.cursor) params.set("cursor", opts.cursor);
-    return request<RequestsByStatusPage>(
-      "GET",
-      `/requests/by-place?${params.toString()}`,
-    );
-  },
-  getRequest: (id: string) =>
-    request<RequestInfoResponse>("GET", `/requests/${encodeURIComponent(id)}`),
-  retryRequest: (id: string) =>
-    request<{ retried: boolean }>("POST", `/requests/${encodeURIComponent(id)}/retry`),
-  cancelRequest: (id: string) =>
-    request<{ cancelled: boolean }>("POST", `/requests/${encodeURIComponent(id)}/cancel`),
-  removeRequest: (id: string) =>
-    request<{ removed: boolean }>("DELETE", `/requests/${encodeURIComponent(id)}`),
-  clearRefusals: (id: string) =>
-    request<unknown>("POST", `/requests/${encodeURIComponent(id)}/clear-refusals`),
-
-  metrics: () => fetch("/api/admin/metrics").then((r) => r.text()),
-  listLogSettings: () =>
-    request<LogSettings[]>("GET", "/log-settings"),
-  setLogSettings: (
-    scope: LogSettingsScope,
-    body: { console: string | null; file: string | null },
-  ) => request<LogSettings>("PUT", `/log-settings/${scope}`, body),
-
-  listSecrets: () => request<SecretEntry[]>("GET", "/secrets"),
-  setSecret: (body: {
-    name: string;
-    value: string;
-    allowedUsers?: AccountRef[];
-    allowedPlaces?: AccountRef[];
-  }) => request<SecretEntry>("POST", "/secrets", body),
-  removeSecret: (name: string) =>
-    request<{ removed: boolean }>("DELETE", `/secrets/${encodeURIComponent(name)}`),
-
-  listAuthed: () => request<AuthedFullInfo[]>("GET", "/authed"),
-  createAuthed: (body: {
-    name: string;
-    for: "worker" | "bot" | "admin";
-    readonly: boolean;
-    onlyTagged?: string[];
-    expiresAt?: number;
-  }) => request<AuthedCreateInfo>("POST", "/authed", body),
-  revokeAuthed: (id: string) =>
-    request<{ revoked: boolean }>("POST", `/authed/${encodeURIComponent(id)}/revoke`),
-  rotateAuthed: (id: string) =>
-    request<{ token: string }>("POST", `/authed/${encodeURIComponent(id)}/rotate`),
-  removeAuthed: (id: string) =>
-    request<{ removed: boolean }>("DELETE", `/authed/${encodeURIComponent(id)}`),
-
-  centralSessions: () =>
-    request<AdminSessionInfo[]>("GET", "/central/sessions"),
-  centralParkedWorkers: () =>
-    request<AdminParkedWorker[]>("GET", "/central/parked-workers"),
-
-  listAccountUsers: () =>
-    request<AccountUserInfo[]>("GET", "/accounts/users"),
-  listAccountPlaces: () =>
-    request<AccountPlaceInfo[]>("GET", "/accounts/places"),
-  updateAccountUser: (id: string, body: AccountUserPatchBody) =>
-    request<{ ok: boolean }>(
-      "PATCH",
-      `/accounts/users/${encodeURIComponent(id)}`,
-      body,
-    ),
-  updateAccountPlace: (id: string, body: AccountPlacePatchBody) =>
-    request<{ ok: boolean }>(
-      "PATCH",
-      `/accounts/places/${encodeURIComponent(id)}`,
-      body,
-    ),
-
-  backfillOrderedRefs: () =>
-    request<{ started: boolean }>(
-      "POST",
-      "/requests/backfill-ordered-refs",
-    ),
-
-  refreshAccountUser: (id: string) =>
-    request<{ requestId: string }>(
-      "POST",
-      `/accounts/users/${encodeURIComponent(id)}/refresh`,
-    ),
-  refreshAccountPlace: (id: string) =>
-    request<{ requestId: string }>(
-      "POST",
-      `/accounts/places/${encodeURIComponent(id)}/refresh`,
-    ),
-  refreshStaleAccounts: () =>
-    request<{ enqueued: number }>("POST", "/accounts/refresh-stale"),
-
-  listRestrictions: (type: "ban" | "limit") =>
-    request<RestrictionInfo[]>("GET", `/restrictions?type=${type}`),
-  createRestriction: (body: CreateRestrictionBody) =>
-    request<{ id: string }>("POST", "/restrictions", body),
-  updateRestriction: (id: string, body: CreateRestrictionBody) =>
-    request<{ updated: boolean }>(
-      "PUT",
-      `/restrictions/${encodeURIComponent(id)}`,
-      body,
-    ),
-  removeRestriction: (id: string) =>
-    request<{ removed: boolean }>(
-      "DELETE",
-      `/restrictions/${encodeURIComponent(id)}`,
-    ),
 };

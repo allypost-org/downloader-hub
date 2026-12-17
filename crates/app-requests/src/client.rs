@@ -3,12 +3,20 @@ use std::{sync::OnceLock, time::Duration};
 use http::{HeaderMap, header};
 pub use reqwest::{Client as RequestClient, ClientBuilder as RequestClientBuilder, RequestBuilder};
 use rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs};
+use thiserror::Error;
 use webpki_root_certs::TLS_SERVER_ROOT_CERTS;
 
 use super::url::UrlWithMeta;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 
+#[derive(Debug, Error)]
+pub enum ClientError {
+    #[error("failed to build HTTP client: {0}")]
+    Build(#[from] reqwest::Error),
+}
+
+#[derive(Debug)]
 pub struct Client;
 
 macro_rules! header_val {
@@ -18,17 +26,14 @@ macro_rules! header_val {
 }
 
 impl Client {
-    pub fn base() -> Result<RequestClient, String> {
-        Self::builder()
-            .build()
-            .map_err(|e| format!("Failed to create client: {:?}", e))
+    pub fn base() -> Result<RequestClient, ClientError> {
+        Ok(Self::builder().build()?)
     }
 
-    pub fn sneaky() -> Result<RequestClient, String> {
-        Self::builder()
+    pub fn sneaky() -> Result<RequestClient, ClientError> {
+        Ok(Self::builder()
             .default_headers(Self::sneaky_headers())
-            .build()
-            .map_err(|e| format!("Failed to create client: {:?}", e))
+            .build()?)
     }
 
     pub fn sneaky_headers() -> HeaderMap {
@@ -62,7 +67,7 @@ impl Client {
         headers
     }
 
-    pub fn request_from_url(url: &UrlWithMeta) -> Result<RequestBuilder, String> {
+    pub fn request_from_url(url: &UrlWithMeta) -> Result<RequestBuilder, ClientError> {
         let mut builder = Self::base()?.request(url.method().clone(), url.url().as_str());
 
         for (k, v) in url.headers() {

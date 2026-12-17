@@ -1,13 +1,11 @@
 use std::sync::Arc;
 
-use serde::{Deserialize, Serializer, de::Deserializer};
+use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
 pub fn deserialize<'de, D>(deserializer: D) -> Result<Arc<[u8]>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    use serde::de::Error;
-
     let str = String::deserialize(deserializer)?;
 
     data_encoding::BASE64

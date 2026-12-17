@@ -12,14 +12,20 @@ pub fn run(cfg: CmdConfig) {
     }
 }
 
-pub type CmdErr = Box<dyn std::error::Error + Send + Sync>;
-pub type CmdResult = Result<(), CmdErr>;
+#[derive(Debug, thiserror::Error)]
+pub enum CmdError {
+    #[error(transparent)]
+    Work(#[from] work::WorkError),
+}
 
 impl CmdConfig {
-    fn run(self) -> CmdResult {
+    fn run(self) -> Result<(), CmdError> {
         match self {
-            Self::List(cfg) => list::run(*cfg),
-            Self::Run(cfg) => work::run(*cfg),
+            Self::List(cfg) => {
+                list::run(*cfg);
+                Ok(())
+            }
+            Self::Run(cfg) => Ok(work::run(*cfg)?),
         }
     }
 }

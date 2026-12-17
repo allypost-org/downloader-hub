@@ -1,12 +1,17 @@
 use std::sync::LazyLock;
 
+use app_requests::UrlWithMeta;
 use regex::Regex;
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::{ExtractInfoRequest, ExtractedInfo, Extractor, twitter::Twitter};
-use crate::{ActionCtx, downloaders::handlers::generic::Generic, extractors::ExtractedUrlInfo};
+use super::{ExtractInfoRequest, ExtractedInfo, Extractor, ExtractorError, twitter::Twitter};
+use crate::{
+    ActionCtx,
+    downloaders::handlers::generic::Generic,
+    extractors::{ExtractedUrlInfo, TumblrError},
+};
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Tumblr;
@@ -26,7 +31,7 @@ impl Extractor for Tumblr {
         &self,
         ctx: &ActionCtx,
         request: &ExtractInfoRequest,
-    ) -> Result<ExtractedInfo, String> {
+    ) -> Result<ExtractedInfo, ExtractorError> {
         let mut info = ExtractedInfo::from_url(
             request,
             Twitter.screenshot_tweet_url_info(ctx, &request.url),
@@ -56,31 +61,31 @@ impl Tumblr {
 }
 
 impl Tumblr {
-    pub async fn fetch_post_media(url: &Url) -> Result<Vec<ExtractedUrlInfo>, String> {
+    pub async fn fetch_post_media(url: &Url) -> Result<Vec<ExtractedUrlInfo>, ExtractorError> {
         let html = app_requests::Client::base()
-            .map_err(|e| format!("Failed to create client: {}", e))?
+            .map_err(TumblrError::CreateClient)?
             .get(url.clone())
             .send()
             .await
-            .map_err(|e| format!("Failed to get tumblr post: {}", e))?
+            .map_err(TumblrError::Send)?
             .error_for_status()
-            .map_err(|e| format!("Got non-200 status code from tumblr: {}", e))?
+            .map_err(TumblrError::Status)?
             .text()
             .await
-            .map_err(|e| format!("Failed to get html from tumblr: {}", e))?;
+            .map_err(TumblrError::Body)?;
 
         tokio::task::spawn_blocking(move || Self::extract_post_media(&html))
             .await
-            .map_err(|e| format!("Post media extraction crashed: {}", e))?
+            .map_err(TumblrError::ExtractTask)?
     }
 
-    pub fn extract_post_media(html: &str) -> Result<Vec<ExtractedUrlInfo>, String> {
+    pub fn extract_post_media(html: &str) -> Result<Vec<ExtractedUrlInfo>, ExtractorError> {
         let html = Html::parse_document(html);
 
         let el_post = html
             .select(&Selector::parse("article").expect("Invalid selector"))
             .next()
-            .ok_or_else(|| "Failed to find post in html".to_string())?;
+            .ok_or(TumblrError::NoPost)?;
 
         let post_media = el_post
             .select(
@@ -91,7 +96,9 @@ impl Tumblr {
             )
             .filter_map(|el| {
                 if let Some(src) = el.value().attr("src") {
-                    return Some(ExtractedUrlInfo::new(src));
+                    return UrlWithMeta::from_url_str(src)
+                        .ok()
+                        .map(ExtractedUrlInfo::new);
                 }
 
                 if let Some(srcset) = el.value().attr("srcset") {
@@ -114,7 +121,9 @@ impl Tumblr {
                     });
 
                     if let Some(best_src) = src_list.first().map(|(_res, url)| url.to_string()) {
-                        return Some(ExtractedUrlInfo::new(best_src));
+                        return UrlWithMeta::from_url_str(&best_src)
+                            .ok()
+                            .map(ExtractedUrlInfo::new);
                     }
                 }
 

@@ -1,11 +1,10 @@
 import { useQuery } from "@tanstack/react-query";
-import { api } from "@/lib/api";
+import { centralQueries } from "@/lib/queries/central";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 
 export function MetricsPage() {
   const metrics = useQuery({
-    queryKey: ["metrics"],
-    queryFn: () => api.metrics(),
+    ...centralQueries.metrics(),
     refetchInterval: 15_000,
     retry: 0,
   });

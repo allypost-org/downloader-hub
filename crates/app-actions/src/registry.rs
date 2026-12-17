@@ -7,9 +7,9 @@ use tracing::{Instrument, trace};
 use crate::{
     ActionCtx,
     actions::handlers::{ALL_ACTIONS, ActionEntry},
-    downloaders::{DownloadRequest, DownloaderEntry, DownloaderReturn, handlers::ALL_DOWNLOADERS},
+    downloaders::{DownloaderEntry, DownloaderReturn, handlers::ALL_DOWNLOADERS},
     extractors::{
-        ExtractInfoRequest, ExtractedInfo,
+        ExtractInfoRequest, ExtractedInfo, ExtractorError,
         handlers::{ALL_EXTRACTORS, ExtractorEntry},
     },
     fixers::{
@@ -117,11 +117,11 @@ impl Actions {
     pub async fn extract_info(
         &self,
         request: &ExtractInfoRequest,
-    ) -> Result<ExtractedInfo, String> {
+    ) -> Result<ExtractedInfo, ExtractorError> {
         let extractor = self
             .first_available_extractor(request)
             .await
-            .ok_or_else(|| "No extractor found".to_string())?;
+            .ok_or(ExtractorError::NoExtractor)?;
 
         trace!(?extractor, "Found extractor");
 
@@ -151,7 +151,7 @@ impl Actions {
 
             tracing::debug!(?info, "Extracted info");
 
-            let download_requests = DownloadRequest::from_extracted_info(&info, download_dir);
+            let download_requests = info.download_requests(download_dir);
 
             tracing::debug!(?download_requests, "Download requests");
 

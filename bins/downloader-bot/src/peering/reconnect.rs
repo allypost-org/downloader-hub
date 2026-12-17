@@ -1,9 +1,11 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use tokio::sync::watch;
-use tracing::{info, warn};
-
-use crate::peering::rpc::RpcClient;
+use tracing::warn;
 
 /// Bounded backoff (with jitter applied per attempt) for the reconnect loop.
 const RECONNECT_BACKOFF: [Duration; 7] = [
@@ -16,31 +18,82 @@ const RECONNECT_BACKOFF: [Duration; 7] = [
     Duration::from_secs(30),
 ];
 
-/// Single-flight reconnect state owned by [`RpcClient`]. The first caller to
+/// Single-flight reconnect state owned by the RPC client. The first caller to
 /// arrive performs the bootstrap + reauth; concurrent callers await the same
 /// attempt instead of racing independent reconnects.
 #[derive(Default)]
 pub struct ReconnectCoordinator {
     /// `Some` while a reconnect is in flight; concurrent callers subscribe to
     /// its durable completion result rather than starting a second bootstrap.
-    in_flight: std::sync::Mutex<Option<Arc<ReconnectAttempt>>>,
+    in_flight: Mutex<Option<Arc<ReconnectAttempt>>>,
 }
 
 struct ReconnectAttempt {
-    completion: watch::Sender<Option<Result<(), Arc<str>>>>,
+    completion: watch::Sender<Option<Result<(), ReconnectError>>>,
 }
 
-impl RpcClient {
-    /// Single-flight reconnect. One caller performs the ticket bootstrap and
-    /// reauth; other request tasks and the heartbeat await the same attempt.
-    /// Failed attempts retry with bounded backoff and jitter until they
-    /// succeed - without a session a bot can do nothing, so this does not
-    /// give up.
-    #[allow(clippy::option_if_let_else)]
-    pub async fn reconnect(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum ReconnectError {
+    #[error("reconnect coordinator closed before completion")]
+    Closed,
+    #[error("reconnect coordinator completed without a result")]
+    NoResult,
+    #[error("the task leading the reconnect was cancelled before it finished")]
+    Cancelled,
+}
+
+// Publishes the leader's outcome and clears `in_flight`. If the leader's future
+// is dropped mid-attempt (e.g. a caller's `timeout_at` fires), `Drop` publishes
+// `Cancelled` instead, so followers wake up and the next caller starts a fresh
+// attempt rather than waiting on one that will never complete.
+struct LeaderGuard<'a> {
+    in_flight: &'a Mutex<Option<Arc<ReconnectAttempt>>>,
+    attempt: Option<Arc<ReconnectAttempt>>,
+}
+
+impl LeaderGuard<'_> {
+    fn finish(mut self, result: Result<(), ReconnectError>) {
+        self.publish(result);
+    }
+
+    fn publish(&mut self, result: Result<(), ReconnectError>) {
+        let Some(attempt) = self.attempt.take() else {
+            return;
+        };
+        let mut guard = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard
+            .as_ref()
+            .is_some_and(|in_flight| Arc::ptr_eq(in_flight, &attempt))
+        {
+            attempt.completion.send_replace(Some(result));
+            guard.take();
+        }
+    }
+}
+
+impl Drop for LeaderGuard<'_> {
+    fn drop(&mut self) {
+        self.publish(Err(ReconnectError::Cancelled));
+    }
+}
+
+impl ReconnectCoordinator {
+    /// Single-flight reconnect. One caller runs `try_once`; other request tasks
+    /// and the heartbeat await the same attempt. Failed attempts retry with
+    /// bounded backoff and jitter until they succeed - without a session a bot
+    /// can do nothing, so this does not give up.
+    #[expect(clippy::option_if_let_else)]
+    pub async fn reconnect<F, Fut, E>(&self, try_once: F) -> Result<(), ReconnectError>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<(), E>>,
+        E: std::fmt::Debug,
+    {
         let (attempt, mut completion, is_leader) = {
             let mut guard = self
-                .coordinator
                 .in_flight
                 .lock()
                 .expect("reconnect in_flight lock poisoned");
@@ -64,60 +117,43 @@ impl RpcClient {
                 completion
                     .changed()
                     .await
-                    .map_err(|_| "reconnect coordinator closed before completion")?;
+                    .map_err(|_| ReconnectError::Closed)?;
             }
             return completion
                 .borrow_and_update()
                 .clone()
-                .ok_or_else(|| "reconnect coordinator completed without a result".into())
-                .and_then(|result| result.map_err(|error| error.to_string().into()));
+                .unwrap_or(Err(ReconnectError::NoResult));
         }
 
-        let result = self
-            .reconnect_with_backoff()
-            .await
-            .map_err(|error| Arc::<str>::from(error.to_string()));
+        let leader = LeaderGuard {
+            in_flight: &self.in_flight,
+            attempt: Some(attempt),
+        };
+        retry_with_backoff(try_once).await;
+        leader.finish(Ok(()));
 
-        let mut guard = self
-            .coordinator
-            .in_flight
-            .lock()
-            .expect("reconnect in_flight lock poisoned");
-        if guard
-            .as_ref()
-            .is_some_and(|in_flight| Arc::ptr_eq(in_flight, &attempt))
-        {
-            attempt.completion.send_replace(Some(result.clone()));
-            guard.take();
-        }
-        drop(guard);
-
-        result.map_err(|error| error.to_string().into())
+        Ok(())
     }
+}
 
-    async fn reconnect_with_backoff(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let mut attempt = 0usize;
-        loop {
-            match self.try_reconnect_once().await {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    warn!(?e, attempt, "reconnect attempt failed; backing off");
-                    let base = RECONNECT_BACKOFF[attempt.min(RECONNECT_BACKOFF.len() - 1)];
-                    let jitter =
-                        rand::random_range(0..u64::try_from(base.as_millis().max(1)).unwrap_or(1));
-                    tokio::time::sleep(Duration::from_millis(jitter)).await;
-                    attempt = attempt.saturating_add(1);
-                }
+async fn retry_with_backoff<F, Fut, E>(try_once: F)
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<(), E>>,
+    E: std::fmt::Debug,
+{
+    let mut attempt = 0usize;
+    loop {
+        match try_once().await {
+            Ok(()) => return,
+            Err(e) => {
+                warn!(?e, attempt, "reconnect attempt failed; backing off");
+                let base = RECONNECT_BACKOFF[attempt.min(RECONNECT_BACKOFF.len() - 1)];
+                let jitter =
+                    rand::random_range(0..u64::try_from(base.as_millis().max(1)).unwrap_or(1));
+                tokio::time::sleep(Duration::from_millis(jitter)).await;
+                attempt = attempt.saturating_add(1);
             }
         }
-    }
-
-    async fn try_reconnect_once(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        info!("Re-bootstrapping: re-fetching join-ticket from central API");
-        let ticket = crate::peering::fetch_ticket_from_api(self.api.clone()).await?;
-        let central_addr = ticket.main.clone();
-        self.reauth(central_addr).await?;
-        info!("Re-authenticated irpc session against central");
-        Ok(())
     }
 }

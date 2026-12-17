@@ -10,10 +10,12 @@ const DIST_INDEX: &str = "frontend/dist/index.html";
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let frontend_dir = manifest_dir.join(FRONTEND_DIR);
-    let dist_index = manifest_dir.join(DIST_INDEX);
+    let frontend = Frontend {
+        dir: manifest_dir.join(FRONTEND_DIR),
+        dist_index: manifest_dir.join(DIST_INDEX),
+    };
 
-    for watched in watched_files(&frontend_dir) {
+    for watched in frontend.watched_files() {
         println!("cargo:rerun-if-changed={}", watched.display());
     }
     println!("cargo:rerun-if-changed=build.rs");
@@ -23,11 +25,11 @@ fn main() {
         return;
     }
 
-    if !is_stale(&frontend_dir, &dist_index) {
+    if !frontend.is_stale() {
         return;
     }
 
-    if dist_index.try_exists().unwrap_or(false) {
+    if frontend.dist_index.try_exists().unwrap_or(false) {
         println!("cargo:warning=[admin-frontend] SPA sources changed; rebuilding");
     } else {
         println!("cargo:warning=[admin-frontend] dist/index.html missing; building SPA");
@@ -44,7 +46,7 @@ fn main() {
         }
     };
 
-    if !ensure_node_modules(&frontend_dir, &bun) {
+    if !frontend.ensure_node_modules(&bun) {
         println!(
             "cargo:warning=[admin-frontend] `bun install` failed; SPA not rebuilt. Run `bun \
              install` in bins/downloader-admin/frontend manually."
@@ -55,7 +57,7 @@ fn main() {
     let status = Command::new(&bun)
         .arg("run")
         .arg("build")
-        .current_dir(&frontend_dir)
+        .current_dir(&frontend.dir)
         .status();
 
     match status {
@@ -71,20 +73,54 @@ fn main() {
     }
 }
 
-fn watched_files(frontend_dir: &Path) -> Vec<PathBuf> {
-    let mut out = vec![
-        frontend_dir.join("index.html"),
-        frontend_dir.join("package.json"),
-        frontend_dir.join("bun.lock"),
-        frontend_dir.join("vite.config.ts"),
-        frontend_dir.join("tsconfig.json"),
-    ];
-    if let Ok(entries) = std::fs::read_dir(frontend_dir.join("src")) {
-        for entry in entries.flatten() {
-            collect_recursive(&entry.path(), &mut out);
+struct Frontend {
+    dir: PathBuf,
+    dist_index: PathBuf,
+}
+
+impl Frontend {
+    fn watched_files(&self) -> Vec<PathBuf> {
+        let mut out = vec![
+            self.dir.join("index.html"),
+            self.dir.join("package.json"),
+            self.dir.join("bun.lock"),
+            self.dir.join("vite.config.ts"),
+            self.dir.join("tsconfig.json"),
+        ];
+        if let Ok(entries) = std::fs::read_dir(self.dir.join("src")) {
+            for entry in entries.flatten() {
+                collect_recursive(&entry.path(), &mut out);
+            }
         }
+        out
     }
-    out
+
+    fn is_stale(&self) -> bool {
+        let Some(dist_mtime) = file_mtime(&self.dist_index) else {
+            return true;
+        };
+
+        for watched in self.watched_files() {
+            if let Some(t) = file_mtime(&watched)
+                && t > dist_mtime
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn ensure_node_modules(&self, bun: &Path) -> bool {
+        if self.dir.join("node_modules").is_dir() {
+            return true;
+        }
+        println!("cargo:warning=[admin-frontend] node_modules missing; running `bun install`");
+        Command::new(bun)
+            .arg("install")
+            .current_dir(&self.dir)
+            .status()
+            .is_ok_and(|s| s.success())
+    }
 }
 
 fn collect_recursive(path: &Path, out: &mut Vec<PathBuf>) {
@@ -97,22 +133,6 @@ fn collect_recursive(path: &Path, out: &mut Vec<PathBuf>) {
     } else {
         out.push(path.to_path_buf());
     }
-}
-
-fn is_stale(frontend_dir: &Path, dist_index: &Path) -> bool {
-    let dist_mtime = match file_mtime(dist_index) {
-        Some(t) => t,
-        None => return true,
-    };
-
-    for watched in watched_files(frontend_dir) {
-        if let Some(t) = file_mtime(&watched)
-            && t > dist_mtime
-        {
-            return true;
-        }
-    }
-    false
 }
 
 fn file_mtime(path: &Path) -> Option<SystemTime> {
@@ -133,16 +153,4 @@ fn which_bun() -> Option<PathBuf> {
         }
     }
     None
-}
-
-fn ensure_node_modules(frontend_dir: &Path, bun: &Path) -> bool {
-    if frontend_dir.join("node_modules").is_dir() {
-        return true;
-    }
-    println!("cargo:warning=[admin-frontend] node_modules missing; running `bun install`");
-    Command::new(bun)
-        .arg("install")
-        .current_dir(frontend_dir)
-        .status()
-        .is_ok_and(|s| s.success())
 }

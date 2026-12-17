@@ -9,7 +9,7 @@ use crate::validators::directory::{
     validate_is_writable_directory, value_parser_parse_valid_directory,
 };
 
-#[derive(derive_more::Debug, Clone, Serialize, Deserialize, Args, Validate)]
+#[derive(Debug, Clone, Serialize, Deserialize, Args, Validate)]
 #[clap(next_help_heading = "Discord bot options")]
 pub struct DiscordBotConfig {
     /// The discord bot token.

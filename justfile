@@ -82,7 +82,8 @@ lint: fmt-check
         --all-features \
         --keep-going \
         -- \
-        -D warnings \
+        -D warnings
+    semguard check --format full
 
 lint-fix:
     cargo clippy \

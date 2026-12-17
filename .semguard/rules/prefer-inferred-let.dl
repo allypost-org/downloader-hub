@@ -1,0 +1,6 @@
+% Let Rust infer the binding type. If the initializer needs a type, prefer a type argument on the call or a typed constructor.
+rust:file(File),
+rust:node(Local, "Local", Line, _, _),
+rust:parent(Pat, Local, "pat", _),
+rust:node(Pat, "PatType", _, _, _),
+rust:parent(_, Local, "init", _)

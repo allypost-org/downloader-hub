@@ -1,16 +1,15 @@
 pub use jiff;
-use serde::{Deserialize, Deserializer, Serializer};
+use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
 pub mod timestamp {
-    use super::{Deserialize, Deserializer, Serializer};
+    use super::{Deserialize, Deserializer, Error, Serializer};
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<jiff::Timestamp, D::Error>
     where
         D: Deserializer<'de>,
     {
-        use serde::de::Error;
         let s = String::deserialize(deserializer)?;
-        let ms: i64 = s.parse().map_err(D::Error::custom)?;
+        let ms = s.parse::<i64>().map_err(D::Error::custom)?;
         jiff::Timestamp::from_millisecond(ms).map_err(D::Error::custom)
     }
 
@@ -47,15 +46,16 @@ pub mod timestamp {
 }
 
 pub mod span {
-    use super::{Deserialize, Deserializer, Serializer};
+    use serde::ser::Error as SerError;
+
+    use super::{Deserialize, Deserializer, Error, Serializer};
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<jiff::Span, D::Error>
     where
         D: Deserializer<'de>,
     {
-        use serde::de::Error;
         let s = String::deserialize(deserializer)?;
-        let ms: i64 = s.parse().map_err(D::Error::custom)?;
+        let ms = s.parse::<i64>().map_err(D::Error::custom)?;
         jiff::Span::new()
             .try_milliseconds(ms)
             .map_err(D::Error::custom)
@@ -65,7 +65,6 @@ pub mod span {
     where
         S: Serializer,
     {
-        use serde::ser::Error;
         let ms = value
             .total(jiff::Unit::Millisecond)
             .map_err(S::Error::custom)?;

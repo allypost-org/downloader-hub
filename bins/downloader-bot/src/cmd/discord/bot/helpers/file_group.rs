@@ -11,6 +11,12 @@ use tracing::trace;
 
 const DISCORD_MAX_ATTACHMENTS_PER_MESSAGE: usize = 10;
 
+#[derive(Debug, Clone)]
+pub struct AttachmentFailure {
+    pub path: PathBuf,
+    pub error: String,
+}
+
 fn attachment_filename(path: &Path, suggested_name: Option<&Path>) -> Option<String> {
     suggested_name
         .and_then(Path::file_name)
@@ -19,24 +25,28 @@ fn attachment_filename(path: &Path, suggested_name: Option<&Path>) -> Option<Str
 }
 
 #[tracing::instrument(skip_all)]
-pub async fn send_attachment_groups<TFiles, TFile, TName, F, Fut>(
+pub async fn send_attachment_groups<TFiles, TFile, TName, F, Fut, E>(
     files: TFiles,
     max_size: Size,
     mut on_group: F,
-) -> Vec<(PathBuf, String)>
+) -> Vec<AttachmentFailure>
 where
     TFiles: IntoIterator<Item = (TFile, Option<TName>)> + Send + std::fmt::Debug,
     TFile: AsRef<Path> + Send,
     TName: AsRef<Path> + Send,
     F: FnMut(Vec<CreateAttachment>) -> Fut + Send,
-    Fut: Future<Output = Result<(), String>> + Send,
+    Fut: Future<Output = Result<(), E>> + Send,
+    E: std::fmt::Display,
 {
     trace!(?files, ?max_size, "Getting file infos");
-    let (file_infos, mut failed) = infos_from_files(files).await;
+    let FileInfos {
+        infos: file_infos,
+        mut failed,
+    } = infos_from_files(files).await;
     trace!(?file_infos, "Got file infos");
 
-    let mut current_group: Vec<CreateAttachment> = Vec::new();
-    let mut current_group_paths: Vec<PathBuf> = Vec::new();
+    let mut current_group = Vec::<CreateAttachment>::new();
+    let mut current_group_paths = Vec::<PathBuf>::new();
     let mut current_group_size = Size::from_const(0);
 
     for info in file_infos {
@@ -45,12 +55,18 @@ where
 
         if size > max_size {
             trace!(?path, ?size, ?max_size, "File is too large");
-            failed.push((path, format!("file is too large: {} > {}", size, max_size)));
+            failed.push(AttachmentFailure {
+                path,
+                error: format!("file is too large: {} > {}", size, max_size),
+            });
             continue;
         }
 
         let Some(filename) = attachment_filename(&info.path, info.suggested_name.as_deref()) else {
-            failed.push((info.path.clone(), "attachment has no filename".to_string()));
+            failed.push(AttachmentFailure {
+                path: info.path.clone(),
+                error: "attachment has no filename".to_string(),
+            });
             continue;
         };
 
@@ -58,12 +74,18 @@ where
             Ok(file) => match CreateAttachment::file(&file, filename).await {
                 Ok(a) => a,
                 Err(e) => {
-                    failed.push((info.path.clone(), format!("failed to read attachment: {e}")));
+                    failed.push(AttachmentFailure {
+                        path: info.path.clone(),
+                        error: format!("failed to read attachment: {e}"),
+                    });
                     continue;
                 }
             },
             Err(e) => {
-                failed.push((info.path.clone(), format!("failed to open attachment: {e}")));
+                failed.push(AttachmentFailure {
+                    path: info.path.clone(),
+                    error: format!("failed to open attachment: {e}"),
+                });
                 continue;
             }
         };
@@ -80,8 +102,12 @@ where
             current_group_size = Size::from_const(0);
             let group_paths = std::mem::take(&mut current_group_paths);
             if let Err(e) = on_group(std::mem::take(&mut current_group)).await {
+                let e = e.to_string();
                 for p in group_paths {
-                    failed.push((p, e.clone()));
+                    failed.push(AttachmentFailure {
+                        path: p,
+                        error: e.clone(),
+                    });
                 }
             }
         }
@@ -94,8 +120,12 @@ where
     if !current_group.is_empty() {
         trace!(group_len = current_group.len(), "Flushing final group");
         if let Err(e) = on_group(current_group).await {
+            let e = e.to_string();
             for p in current_group_paths {
-                failed.push((p, e.clone()));
+                failed.push(AttachmentFailure {
+                    path: p,
+                    error: e.clone(),
+                });
             }
         }
     }
@@ -112,9 +142,12 @@ struct FileInfo {
     metadata: std::fs::Metadata,
 }
 
-async fn infos_from_files<TFiles, TFile, TName>(
-    files: TFiles,
-) -> (Vec<FileInfo>, Vec<(PathBuf, String)>)
+struct FileInfos {
+    infos: Vec<FileInfo>,
+    failed: Vec<AttachmentFailure>,
+}
+
+async fn infos_from_files<TFiles, TFile, TName>(files: TFiles) -> FileInfos
 where
     TFiles: IntoIterator<Item = (TFile, Option<TName>)>,
     TFile: AsRef<Path> + Send,
@@ -134,10 +167,10 @@ where
                     Ok(meta) => meta,
                     Err(e) => {
                         trace!(?e, "Failed to get metadata for file");
-                        failed.lock().await.push((
-                            file_path.clone(),
-                            "failed to get metadata for file".to_string(),
-                        ));
+                        failed.lock().await.push(AttachmentFailure {
+                            path: file_path.clone(),
+                            error: "failed to get metadata for file".to_string(),
+                        });
                         return None;
                     }
                 };
@@ -158,5 +191,5 @@ where
 
     let failed = failed.lock().await.iter().cloned().collect();
 
-    (infos, failed)
+    FileInfos { infos, failed }
 }

@@ -4,34 +4,35 @@ use serde::Deserialize;
 use tracing::{debug, trace};
 use url::Url;
 
+use crate::extractors::ActivityPubError;
+
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 pub struct NodeInfo {
     pub software: NodeInfoSoftware,
 }
 
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 pub struct NodeInfoSoftware {
     pub name: String,
     pub version: String,
 }
 
 #[tracing::instrument]
-pub async fn get_node_info(node_url: &str) -> Result<NodeInfo, String> {
+pub async fn fetch_node_info(node_url: &str) -> Result<NodeInfo, ActivityPubError> {
     #[derive(Debug, Deserialize)]
     struct NodeInfoList {
         links: Vec<NodeInfoLink>,
     }
 
-    #[derive(Debug, Deserialize)]
+    #[derive(derive_more::Debug, Deserialize)]
     struct NodeInfoLink {
         rel: String,
+        #[debug("{:?}", href.as_str())]
         href: Url,
     }
 
     let url = {
-        let mut url = Url::parse(node_url).map_err(|e| format!("Failed to parse URL: {:?}", e))?;
+        let mut url = Url::parse(node_url).map_err(ActivityPubError::ParseNodeUrl)?;
 
         url.set_path("/.well-known/nodeinfo");
 
@@ -46,15 +47,15 @@ pub async fn get_node_info(node_url: &str) -> Result<NodeInfo, String> {
         .header(header::ACCEPT, "application/json")
         .send()
         .await
-        .map_err(|e| format!("Failed to get NodeInfo: {:?}", e))?
+        .map_err(ActivityPubError::NodeInfoRequest)?
         .text()
         .await
-        .map_err(|e| format!("Failed to get NodeInfo: {:?}", e))?;
+        .map_err(ActivityPubError::NodeInfoRequest)?;
 
     trace!(len = info_list_resp.len(), "Got info list response");
 
-    let info_list: NodeInfoList = serde_json::from_str(&info_list_resp)
-        .map_err(|e| format!("Failed to parse NodeInfo: {:?}", e))?;
+    let info_list = serde_json::from_str::<NodeInfoList>(&info_list_resp)
+        .map_err(ActivityPubError::NodeInfoParse)?;
 
     trace!(?info_list, "Got info list");
 
@@ -66,17 +67,18 @@ pub async fn get_node_info(node_url: &str) -> Result<NodeInfo, String> {
                 .starts_with("http://nodeinfo.diaspora.software/ns/schema/2.")
         })
         .map(|x| x.href)
-        .ok_or_else(|| "No NodeInfo URL found".to_string())?;
+        .ok_or(ActivityPubError::NoNodeInfoUrl)?;
 
     trace!(?info_url, "Got info URL");
 
-    client
+    let info = client
         .get(info_url.as_str())
         .header(header::ACCEPT, "application/json")
         .send()
         .await
-        .map_err(|e| e.to_string())?
-        .json()
+        .map_err(ActivityPubError::NodeInfoFetch)?
+        .json::<NodeInfo>()
         .await
-        .map_err(|e| e.to_string())
+        .map_err(ActivityPubError::NodeInfoFetch)?;
+    Ok(info)
 }

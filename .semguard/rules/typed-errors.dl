@@ -1,0 +1,76 @@
+% Errors are typed: a `thiserror` enum per failure domain, not
+% `Box<dyn Error>`, `anyhow`, or a string (`Result<_, String>`,
+% `Result<_, Arc<str>>`, ...). Callers can then match on the failure kind (e.g.
+% auth-rejected vs transient), and `#[source]` chains keep the cause instead of
+% flattening it into text.
+%
+% Also caught: a type alias that is exactly `Result<_, String>`, a
+% `type Err = String` / `type Error = String` associated type, a crate that
+% depends on `anyhow` (reported at the crate root), and a catch-all
+% `Message(String)`-style variant (`Message`, `Other`, `Custom`, `Generic`,
+% `Unknown`) on an error enum - give each failure its own variant instead.
+%
+% Wrap foreign errors in a variant (`#[error("...")] Connect(#[from] X)`), or
+% say why with `semguard: -typed-errors`.
+boxed_dyn_error(File, Line) :-
+    ref(F, "std::error::Error", "type", File, Line),
+    ref(F, "std::boxed::Box", "type", File, Line).
+
+string_error_type(Ty) :-
+    rust:returns(_, Ty),
+    matchesRegex(Ty, "Result<.*,((?:[A-Za-z_]+::)*(String|Arc<str>|Rc<str>|Box<str>)|&(?:'static )?str)>+$").
+string_error_type(Ty) :-
+    rust:field(_, _, _, Ty),
+    matchesRegex(Ty, "Result<.*,((?:[A-Za-z_]+::)*(String|Arc<str>|Rc<str>|Box<str>)|&(?:'static )?str)>+$").
+string_error_type(Ty) :-
+    rust:param(_, _, _, Ty),
+    matchesRegex(Ty, "Result<.*,((?:[A-Za-z_]+::)*(String|Arc<str>|Rc<str>|Box<str>)|&(?:'static )?str)>+$").
+
+string_error_at(File, Line) :-
+    rust:returns(F, Ty), string_error_type(Ty), defined_at(F, File, Line).
+string_error_at(File, Line) :-
+    rust:field(S, _, _, Ty), string_error_type(Ty), defined_at(S, File, Line).
+string_error_at(File, Line) :-
+    rust:param(F, _, _, Ty), string_error_type(Ty), defined_at(F, File, Line).
+
+% `type R<T> = Result<T, String>`: the alias names only `Result` and `String`.
+% An alias that also names an error type (`Result<String, MyError>`) is fine.
+alias_names_other(A) :-
+    symbol(A, "type", _),
+    ref(A, T, "type", _, _),
+    !matchesRegex(T, "^std::(result::Result|string::String)$").
+
+string_result_alias_at(File, Line) :-
+    symbol(A, "type", _),
+    ref(A, "std::result::Result", "type", File, Line),
+    ref(A, "std::string::String", "type", File, Line),
+    !alias_names_other(A).
+
+% `impl FromStr for X { type Err = String; }` (and `TryFrom`'s `type Error`).
+string_assoc_error_at(File, Line) :-
+    symbol(A, "type", N),
+    matchesRegex(N, "^(Err|Error)$"),
+    ref(A, "std::string::String", "type", File, Line),
+    !alias_names_other(A).
+
+anyhow_dep_at(File, Line) :-
+    cargo:dependency(Pkg, "anyhow", _, _),
+    rust:crate(C, Pkg, Kind),
+    !matchesRegex(Kind, "^build$"),
+    defined_at(C, File, Line).
+
+catch_all_variant_at(File, Line) :-
+    rust:field(V, _, _, "String"),
+    matchesRegex(V, "::(Message|Other|Custom|Generic|Unknown)$"),
+    parent(V, E),
+    rust:derive(E, "Error"),
+    defined_at(V, File, Line).
+
+untyped_error(File, Line) :- boxed_dyn_error(File, Line).
+untyped_error(File, Line) :- string_error_at(File, Line).
+untyped_error(File, Line) :- string_result_alias_at(File, Line).
+untyped_error(File, Line) :- string_assoc_error_at(File, Line).
+untyped_error(File, Line) :- anyhow_dep_at(File, Line).
+untyped_error(File, Line) :- catch_all_variant_at(File, Line).
+
+untyped_error(File, Line)

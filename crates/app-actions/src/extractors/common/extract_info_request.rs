@@ -1,4 +1,4 @@
-use app_requests::{Client, RequestBuilder};
+use app_requests::{Client, ClientError, RequestBuilder};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, header};
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -65,7 +65,7 @@ impl ExtractInfoRequest {
 }
 
 impl ExtractInfoRequest {
-    pub fn as_request_builder(&self, ctx: &ActionCtx) -> Result<RequestBuilder, String> {
+    pub fn as_request_builder(&self, ctx: &ActionCtx) -> Result<RequestBuilder, ClientError> {
         let mut builder = Client::base()?.request(
             self.method
                 .as_str()
@@ -124,14 +124,6 @@ impl TryFrom<String> for ExtractInfoRequest {
     type Error = url::ParseError;
 
     fn try_from(url: String) -> Result<Self, Self::Error> {
-        url.as_str().try_into()
-    }
-}
-
-impl TryFrom<&String> for ExtractInfoRequest {
-    type Error = url::ParseError;
-
-    fn try_from(url: &String) -> Result<Self, Self::Error> {
         url.as_str().try_into()
     }
 }

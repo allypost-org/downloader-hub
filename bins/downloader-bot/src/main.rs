@@ -5,6 +5,7 @@ use tracing::{Level, debug, trace};
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+mod build_info;
 mod cmd;
 mod config;
 mod peering;
@@ -29,7 +30,7 @@ fn main() {
     });
 
     app_logger::init_with_options(
-        app_logger::LogOptions::new()
+        app_logger::LogOptions::default()
             .with_log_file(config.log_file.clone())
             .with_console_format(config.log_format)
             .with_file_format(config.log_file_format)
@@ -47,22 +48,22 @@ fn main() {
 
     trace!(config = ?config, "Running with config");
     debug!(
-        app_name = config::Config::app_name_with_version(),
-        app_version = config::Config::app_version(),
-        built = config::Config::build_date(),
-        rustc_version = config::Config::rustc_version(),
+        app_name = build_info::NAME_WITH_VERSION,
+        app_version = build_info::VERSION,
+        built = app_config::BUILD_DATE,
+        rustc_version = app_config::BUILD_RUSTC_VERSION,
         "Build info"
     );
 
     run_future(async_main(config));
 }
 
-async fn async_main(
-    config: config::Config,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let capabilities = app_peer_comms::rpc::request::Capabilities::Bot {
-        platform: config.cmd.platform().to_string(),
-    };
+async fn async_main(config: config::Config) -> Result<(), peering::InitPeeringError> {
+    let capabilities = app_peer_comms::rpc::request::Capabilities::Bot(
+        app_peer_comms::rpc::request::BotCapabilities {
+            platform: config.cmd.platform().to_string(),
+        },
+    );
     let rpc = peering::init_peering_endpoint(config.peer, capabilities).await?;
     let dependency_paths = std::sync::Arc::new(config.dependency_paths.clone());
 

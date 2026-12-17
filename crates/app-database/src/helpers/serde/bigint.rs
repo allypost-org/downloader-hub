@@ -1,11 +1,9 @@
-use serde::{Deserialize, Deserializer, Serializer};
+use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
 pub fn deserialize<'de, D>(deserializer: D) -> Result<u64, D::Error>
 where
     D: Deserializer<'de>,
 {
-    use serde::de::Error;
-
     let str = String::deserialize(deserializer)?;
 
     str.parse().map_err(D::Error::custom)
@@ -25,7 +23,7 @@ pub mod option {
     where
         D: Deserializer<'de>,
     {
-        let opt: Option<String> = Option::deserialize(deserializer)?;
+        let opt = Option::<String>::deserialize(deserializer)?;
         opt.map(|s| s.parse::<u64>())
             .transpose()
             .map_err(serde::de::Error::custom)

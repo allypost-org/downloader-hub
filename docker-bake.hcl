@@ -23,7 +23,7 @@ variable "SHA" {
 }
 
 variable "RUST_VERSION" {
-  default = "1.96"
+  default = "1.100"
 }
 
 variable "UPX_VERSION" {

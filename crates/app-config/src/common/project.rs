@@ -9,24 +9,19 @@ pub static APPLICATION_NAME: &str = match option_env!("APPLICATION_NAME") {
 pub static ORGANIZATION_NAME: &str = "allypost";
 pub static ORGANIZATION_QUALIFIER: &str = "net";
 
+#[derive(Debug)]
 pub struct ProjectConfig;
 impl ProjectConfig {
     #[must_use]
     #[inline]
     pub fn config_dir() -> Option<PathBuf> {
-        Self::get_project_dir().map(|x| x.config_dir().into())
-    }
-
-    #[must_use]
-    #[inline]
-    pub fn get_config_dir(&self) -> Option<PathBuf> {
-        Self::config_dir()
+        Self::project_dir().map(|x| x.config_dir().into())
     }
 
     #[must_use]
     #[inline]
     pub fn cache_dir() -> PathBuf {
-        Self::get_project_dir().map_or_else(
+        Self::project_dir().map_or_else(
             || env::temp_dir().join(APPLICATION_NAME),
             |x| x.cache_dir().into(),
         )
@@ -34,13 +29,7 @@ impl ProjectConfig {
 
     #[must_use]
     #[inline]
-    pub fn get_cache_dir(&self) -> PathBuf {
-        Self::cache_dir()
-    }
-
-    #[must_use]
-    #[inline]
-    pub fn get_project_dir() -> Option<ProjectDirs> {
+    pub fn project_dir() -> Option<ProjectDirs> {
         ProjectDirs::from(ORGANIZATION_QUALIFIER, ORGANIZATION_NAME, APPLICATION_NAME)
     }
 }

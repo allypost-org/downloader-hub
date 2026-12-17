@@ -1,7 +1,11 @@
-use std::{fmt, str};
+use std::{convert::Infallible, fmt, str};
 
-#[allow(clippy::enum_glob_use)]
-use self::Charset::*;
+use self::Charset::{
+    Big5, Euc_Jp, Euc_Kr, Ext, Gb2312, Iso_2022_Jp, Iso_2022_Jp_2, Iso_2022_Kr, Iso_8859_1,
+    Iso_8859_2, Iso_8859_3, Iso_8859_4, Iso_8859_5, Iso_8859_6, Iso_8859_6_E, Iso_8859_6_I,
+    Iso_8859_7, Iso_8859_8, Iso_8859_8_E, Iso_8859_8_I, Iso_8859_9, Iso_8859_10, Koi8_R, Shift_Jis,
+    Us_Ascii, Utf_8,
+};
 
 /// A MIME character set.
 ///
@@ -9,7 +13,7 @@ use self::Charset::*;
 ///
 /// See <http://www.iana.org/assignments/character-sets/character-sets.xhtml>.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(non_camel_case_types)]
+#[expect(non_camel_case_types)]
 pub enum Charset {
     Us_Ascii,
     Iso_8859_1,
@@ -42,7 +46,7 @@ pub enum Charset {
 
 impl Charset {
     fn label(&self) -> &str {
-        match *self {
+        match self {
             Us_Ascii => "US-ASCII",
             Iso_8859_1 => "ISO-8859-1",
             Iso_8859_2 => "ISO-8859-2",
@@ -68,7 +72,7 @@ impl Charset {
             Big5 => "Big5",
             Koi8_R => "KOI8-R",
             Utf_8 => "UTF-8",
-            Ext(ref s) => s,
+            Ext(s) => s,
         }
     }
 
@@ -117,9 +121,9 @@ impl fmt::Display for Charset {
 }
 
 impl str::FromStr for Charset {
-    type Err = anyhow::Error;
+    type Err = Infallible;
 
-    fn from_str(s: &str) -> Result<Self, anyhow::Error> {
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(match s.to_ascii_uppercase().as_ref() {
             "US-ASCII" => Us_Ascii,
             "ISO-8859-1" => Iso_8859_1,

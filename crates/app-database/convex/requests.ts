@@ -1094,7 +1094,6 @@ export const completeAccountRefresh = mutation({
   },
 });
 
-// ---------------------------------------------------------------------------
 // Delivery lease mutations.
 //
 // A bot that observes `inProgress(waitingForRequester=true)` claims the
@@ -1103,7 +1102,6 @@ export const completeAccountRefresh = mutation({
 // `deliveryCleanup` fallback. `finishDelivery`, `releaseDelivery`, and
 // `deliveryCleanup` all fence on that attempt id: a stale task or delayed
 // scheduled function cannot mutate a newer attempt.
-// ---------------------------------------------------------------------------
 
 export const ackDelivery = mutation({
   args: {
@@ -1511,15 +1509,16 @@ export const getByOrderedBy = query({
   handler: async (ctx, args) => {
     const numItems = paginateLimit(args.limit);
     const cursor = args.cursor ?? null;
+    const statusType = args.statusType;
 
-    const result = args.statusType
+    const result = statusType
       ? await ctx.db
           .query(requestsId)
           .withIndex("by_ordered_by_status", (q) =>
             q
               .eq("orderedBy.platform", args.platform)
               .eq("orderedBy.id", args.id)
-              .eq("status.Type", args.statusType!),
+              .eq("status.Type", statusType),
           )
           .order("desc")
           .paginate({ numItems, cursor })
@@ -1549,15 +1548,16 @@ export const getByOrderedIn = query({
   handler: async (ctx, args) => {
     const numItems = paginateLimit(args.limit);
     const cursor = args.cursor ?? null;
+    const statusType = args.statusType;
 
-    const result = args.statusType
+    const result = statusType
       ? await ctx.db
           .query(requestsId)
           .withIndex("by_ordered_in_status", (q) =>
             q
               .eq("orderedIn.platform", args.platform)
               .eq("orderedIn.id", args.id)
-              .eq("status.Type", args.statusType!),
+              .eq("status.Type", statusType),
           )
           .order("desc")
           .paginate({ numItems, cursor })
@@ -1641,6 +1641,74 @@ function refsEqual(a: AccountRef | undefined, b: AccountRef): boolean {
   return !!a && a.platform === b.platform && a.id === b.id;
 }
 
+async function backfillRowRefs(
+  ctx: MutationCtx,
+  row: Doc<typeof requestsId>,
+  now: bigint,
+): Promise<"patched" | "skipped"> {
+  const hasBy = !!row.orderedBy;
+  const hasIn = !!row.orderedIn;
+  if (hasBy && hasIn) {
+    return "skipped";
+  }
+
+  const parsed = row.idempotencyKey
+    ? parseIdempotencyKey(row.idempotencyKey)
+    : null;
+  const sm = parseStatusMessage(row);
+
+  let platform: Platform | null = null;
+  let placeId: string | null = null;
+  let userId: string | null = null;
+
+  if (parsed) {
+    platform = parsed.platform;
+    placeId = parsed.placeId;
+  }
+  if (sm) {
+    if (!platform) {
+      if (sm.channel_id) platform = "discord";
+      else if (sm.chat_id) platform = "telegram";
+    }
+    if (!placeId) {
+      placeId = sm.channel_id ?? sm.chat_id ?? null;
+    }
+    if (sm.author_id) userId = sm.author_id;
+    else if (
+      platform === "telegram" &&
+      sm.chat_id &&
+      sm.chat_id.startsWith("-") === false
+    ) {
+      userId = sm.chat_id;
+    }
+  }
+
+  const orderedIn: AccountRef | null =
+    platform && placeId ? { platform, id: placeId } : null;
+  const orderedBy: AccountRef | null =
+    platform && userId ? { platform, id: userId } : null;
+
+  const patchBy =
+    !hasBy && orderedBy && !refsEqual(row.orderedBy, orderedBy)
+      ? orderedBy
+      : null;
+  const patchIn =
+    !hasIn && orderedIn && !refsEqual(row.orderedIn, orderedIn)
+      ? orderedIn
+      : null;
+
+  if (!patchBy && !patchIn) {
+    return "skipped";
+  }
+
+  await ctx.db.patch(row._id, {
+    ...(patchBy ? { orderedBy: patchBy } : {}),
+    ...(patchIn ? { orderedIn: patchIn } : {}),
+    lastModified: now,
+  });
+  return "patched";
+}
+
 export const backfillOrderedRefs = internalMutation({
   args: {
     cursor: v.optional(v.string()),
@@ -1666,75 +1734,15 @@ export const backfillOrderedRefs = internalMutation({
     });
     const { page, continueCursor, isDone } = result;
 
-    let pagePatched = 0;
-    let pageSkipped = 0;
     const now = BigInt(Date.now());
 
-    for (const row of page) {
-      const hasBy = !!row.orderedBy;
-      const hasIn = !!row.orderedIn;
-      if (hasBy && hasIn) {
-        pageSkipped += 1;
-        continue;
-      }
-
-      const parsed = row.idempotencyKey
-        ? parseIdempotencyKey(row.idempotencyKey)
-        : null;
-      const sm = parseStatusMessage(row);
-
-      let platform: Platform | null = null;
-      let placeId: string | null = null;
-      let userId: string | null = null;
-
-      if (parsed) {
-        platform = parsed.platform;
-        placeId = parsed.placeId;
-      }
-      if (sm) {
-        if (!platform) {
-          if (sm.channel_id) platform = "discord";
-          else if (sm.chat_id) platform = "telegram";
-        }
-        if (!placeId) {
-          placeId = sm.channel_id ?? sm.chat_id ?? null;
-        }
-        if (sm.author_id) userId = sm.author_id;
-        else if (
-          platform === "telegram" &&
-          sm.chat_id &&
-          sm.chat_id.startsWith("-") === false
-        ) {
-          userId = sm.chat_id;
-        }
-      }
-
-      const orderedIn: AccountRef | null =
-        platform && placeId ? { platform, id: placeId } : null;
-      const orderedBy: AccountRef | null =
-        platform && userId ? { platform, id: userId } : null;
-
-      const patchBy =
-        !hasBy && orderedBy && !refsEqual(row.orderedBy, orderedBy)
-          ? orderedBy
-          : null;
-      const patchIn =
-        !hasIn && orderedIn && !refsEqual(row.orderedIn, orderedIn)
-          ? orderedIn
-          : null;
-
-      if (!patchBy && !patchIn) {
-        pageSkipped += 1;
-        continue;
-      }
-
-      await ctx.db.patch(row._id, {
-        ...(patchBy ? { orderedBy: patchBy } : {}),
-        ...(patchIn ? { orderedIn: patchIn } : {}),
-        lastModified: now,
-      });
-      pagePatched += 1;
-    }
+    const outcomes = await Promise.all(
+      page.map((row) => backfillRowRefs(ctx, row, now)),
+    );
+    const pagePatched = outcomes.filter(
+      (outcome) => outcome === "patched",
+    ).length;
+    const pageSkipped = page.length - pagePatched;
 
     const totals = {
       processed: processed + page.length,

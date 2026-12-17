@@ -6,13 +6,13 @@ iroh wrapper + the irpc control protocol. Provides the `PeeringEndpoint` that `d
 
 - `src/lib.rs` - `PeeringEndpoint` (iroh `Endpoint` + `Router` + gossip + blobs + peer list) and `PeeringEndpointBuilder`. Built per-binary via the builder and shared as `Arc<PeeringEndpoint>` (no global). Re-exports `irpc`/`irpc_iroh` and key iroh types (`IrohConnection`, `IrohProtocolHandler`, `IrohGossipSender`, ...).
 - `src/rpc/` - the irpc control protocol: `CentralProtocol` (`#[rpc_requests]`-derived, the wire-level request/response definition), `CentralRequest` (generated message enum), `CentralBroadcast` (gossip payload), `request` payloads, `AuthResult`, and `RPC_ALPN = b"downloader-hub/rpc/1"`.
-- `src/message/v1/` - shared payload types reused by the irpc protocol + the binaries: `common/{RequestId, file::FileReference, request_info::RequestInfo}` and `central/{work_request::WorkRequest, *_result}`. (The old `Message`/`V1Message`/`WorkerMessage`/`BotMessage`/`CentralMessage` enums and `SignedMessage` were removed with the irpc migration.)
+- `src/message/v1/` - shared payload types reused by the irpc protocol + the binaries: `common/{RequestId, file::FileReference, request_info::RequestInfo}` and `central/{work_request, work_request_snapshot, work_request_watch_event, results/*_result}`. (The old `Message`/`V1Message`/`WorkerMessage`/`BotMessage`/`CentralMessage` enums and `SignedMessage` were removed with the irpc migration.)
 - `src/ticket/` - join tickets. `targeted::TargetedTicket` is the parsed form used at peer join; `TicketTarget::{Bot,Worker}` scopes it.
 - `src/helpers/` - small utilities.
 
 ## Conventions
 
-- Trace logs target `PeeringEndpoint::trace_span_name()` (the literal `"peering"`) - keep this stable; env log filters reference it.
+- Trace logs target `PeeringEndpoint::trace_span_name()` / `PEERING_TRACE_TARGET` (the literal `"peering"`) - keep this stable; env log filters reference it.
 - Direct peer connections are cached in a `moka` future cache (TTI 2 min, cap 30). Don't bypass it with ad-hoc `connect()` calls.
 - Expiring blob tags are prefixed `__expiring-<rfc3339>`; `downloader-worker` periodically GCs them via `delete_expired_tags`.
 - Gossip payloads are raw postcard via `PeeringEndpoint::broadcast_raw` / `decode_raw` (no envelope - iroh-gossip authenticates the sender by node id).

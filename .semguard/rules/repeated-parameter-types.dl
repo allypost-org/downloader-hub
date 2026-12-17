@@ -1,0 +1,8 @@
+% Multiple parameters share the same type. Consider distinct types or a struct with named fields when swapping arguments would be a mistake.
+repeated_type(Function, Type) :-
+    rust:param(Function, First, FirstName, Type),
+    rust:param(Function, Second, SecondName, Type),
+    First < Second, FirstName != "self", SecondName != "self",
+    !contains(Type, "impl ").
+
+repeated_type(Function, Type), defined_at(Function, File, Line)

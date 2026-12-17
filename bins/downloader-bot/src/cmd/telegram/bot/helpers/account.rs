@@ -12,12 +12,15 @@ use teloxide::{
 };
 
 use super::super::TelegramBot;
-use crate::cmd::_common::account_refresh::{PlaceFetchFut, UserFetchFut};
+use crate::cmd::_common::{
+    account_refresh::{PlaceFetchFut, UserFetchFut},
+    accounts::{PlaceSnapshot, UserSnapshot},
+};
 
 /// Build the end-user snapshot + ref from `msg.from`. Returns `None` for
 /// channel posts and other messages with no sender (those have only a chat).
-pub fn user_from_message(msg: &teloxide::types::Message) -> Option<(AccountUser, AccountUserRef)> {
-    let user: &User = msg.from.as_ref()?;
+pub fn user_from_message(msg: &teloxide::types::Message) -> Option<UserSnapshot> {
+    let user = msg.from.as_ref()?;
     let snapshot = AccountUser {
         platform: Platform::Telegram,
         platform_id: user.id.to_string(),
@@ -26,11 +29,14 @@ pub fn user_from_message(msg: &teloxide::types::Message) -> Option<(AccountUser,
         is_bot: Some(user.is_bot),
         last_seen: 0,
     };
-    let r#ref = AccountUserRef {
+    let reference = AccountUserRef {
         platform: Platform::Telegram,
         id: user.id.to_string(),
     };
-    Some((snapshot, r#ref))
+    Some(UserSnapshot {
+        user: snapshot,
+        reference,
+    })
 }
 
 fn build_user_display_name(user: &User) -> Option<String> {
@@ -46,7 +52,7 @@ fn build_user_display_name(user: &User) -> Option<String> {
 }
 
 #[must_use]
-pub fn place_from_chat(chat: &Chat) -> (AccountPlace, AccountPlaceRef) {
+pub fn place_from_chat(chat: &Chat) -> PlaceSnapshot {
     let id = chat.id.to_string();
     let snapshot = AccountPlace {
         platform: Platform::Telegram,
@@ -57,11 +63,14 @@ pub fn place_from_chat(chat: &Chat) -> (AccountPlace, AccountPlaceRef) {
         parent_platform_id: None,
         last_seen: 0,
     };
-    let r#ref = AccountPlaceRef {
+    let reference = AccountPlaceRef {
         platform: Platform::Telegram,
         id,
     };
-    (snapshot, r#ref)
+    PlaceSnapshot {
+        place: snapshot,
+        reference,
+    }
 }
 
 const fn chat_kind_str(kind: &ChatKind) -> &'static str {
@@ -75,7 +84,7 @@ const fn chat_kind_str(kind: &ChatKind) -> &'static str {
     }
 }
 
-pub fn fetch_user_fut(bot: Arc<TelegramBot>) -> impl Fn(&str) -> UserFetchFut {
+pub fn fetch_user_fut(bot: Arc<TelegramBot>) -> impl Fn(&str) -> UserFetchFut<AccountFetchError> {
     move |platform_id| {
         let id = platform_id.to_string();
         let bot = bot.clone();
@@ -83,7 +92,7 @@ pub fn fetch_user_fut(bot: Arc<TelegramBot>) -> impl Fn(&str) -> UserFetchFut {
     }
 }
 
-pub fn fetch_place_fut(bot: Arc<TelegramBot>) -> impl Fn(&str) -> PlaceFetchFut {
+pub fn fetch_place_fut(bot: Arc<TelegramBot>) -> impl Fn(&str) -> PlaceFetchFut<AccountFetchError> {
     move |platform_id| {
         let id = platform_id.to_string();
         let bot = bot.clone();
@@ -91,38 +100,47 @@ pub fn fetch_place_fut(bot: Arc<TelegramBot>) -> impl Fn(&str) -> PlaceFetchFut 
     }
 }
 
-fn parse_chat_id(platform_id: &str) -> Result<ChatId, String> {
-    let id: i64 = platform_id
-        .parse()
-        .map_err(|_| format!("invalid telegram chat id: {platform_id}"))?;
+#[derive(Debug, thiserror::Error)]
+pub enum AccountFetchError {
+    #[error("invalid telegram chat id: {0}")]
+    InvalidChatId(String),
+    #[error("get_chat failed: {0}")]
+    GetChat(#[source] teloxide::RequestError),
+    #[error("chat {0} is not a user private chat")]
+    NotAUser(String),
+}
+
+fn parse_chat_id(platform_id: &str) -> Result<ChatId, AccountFetchError> {
+    let id = platform_id
+        .parse::<i64>()
+        .map_err(|_| AccountFetchError::InvalidChatId(platform_id.to_string()))?;
     Ok(ChatId(id))
 }
 
 pub async fn fetch_user_by_platform_id(
     bot: &TelegramBot,
     platform_id: &str,
-) -> Result<AccountUser, String> {
+) -> Result<AccountUser, AccountFetchError> {
     let chat_id = parse_chat_id(platform_id)?;
     let chat = bot
         .bot()
         .get_chat(chat_id)
         .await
-        .map_err(|e| format!("get_chat failed: {e}"))?;
-    user_from_chat_full(&chat)
-        .ok_or_else(|| format!("chat {platform_id} is not a user private chat"))
+        .map_err(AccountFetchError::GetChat)?;
+    user_from_chat_full(&chat).ok_or_else(|| AccountFetchError::NotAUser(platform_id.to_string()))
 }
 
 pub async fn fetch_place_by_platform_id(
     bot: &TelegramBot,
     platform_id: &str,
-) -> Result<AccountPlace, String> {
+) -> Result<AccountPlace, AccountFetchError> {
     let chat_id = parse_chat_id(platform_id)?;
     let chat = bot
         .bot()
         .get_chat(chat_id)
         .await
-        .map_err(|e| format!("get_chat failed: {e}"))?;
-    Ok(place_from_chat_full(&chat).0)
+        .map_err(AccountFetchError::GetChat)?;
+    Ok(place_from_chat_full(&chat).place)
 }
 
 fn build_private_display_name(private: &ChatFullInfoPrivate) -> Option<String> {
@@ -149,7 +167,7 @@ fn user_from_chat_full(chat: &ChatFullInfo) -> Option<AccountUser> {
     })
 }
 
-fn place_from_chat_full(chat: &ChatFullInfo) -> (AccountPlace, AccountPlaceRef) {
+fn place_from_chat_full(chat: &ChatFullInfo) -> PlaceSnapshot {
     let id = chat.id.to_string();
     let snapshot = AccountPlace {
         platform: Platform::Telegram,
@@ -160,11 +178,14 @@ fn place_from_chat_full(chat: &ChatFullInfo) -> (AccountPlace, AccountPlaceRef) 
         parent_platform_id: None,
         last_seen: 0,
     };
-    let r#ref = AccountPlaceRef {
+    let reference = AccountPlaceRef {
         platform: Platform::Telegram,
         id,
     };
-    (snapshot, r#ref)
+    PlaceSnapshot {
+        place: snapshot,
+        reference,
+    }
 }
 
 const fn chat_full_info_kind_str(kind: &ChatFullInfoKind) -> &'static str {

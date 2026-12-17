@@ -4,26 +4,26 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::anyhow;
 use app_config::common::ProjectConfig;
 use app_helpers::{
     ffprobe::{self, FfProbeResult, Stream},
+    fs::{temp_dir::TempDir, trash::move_to_trash},
     id::time_thread_id,
-    temp_dir::TempDir,
-    trash::move_to_trash,
 };
 use futures::future::BoxFuture;
 use image::ColorType;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 use tokio::{fs, process::Command};
 use tracing::{debug, error, trace};
 
 use crate::{
     ActionCtx,
     fixers::{
-        Fixer, FixerReturn, IntoFixerReturn,
-        common::{FixRequest, FixResult, FixerError},
+        Fixer, FixerReturn,
+        common::{
+            CopyFailed, FixRequest, FixResult, FixerError, MediaFormatsError, TranscodeError,
+            TransformFailed,
+        },
     },
 };
 
@@ -176,7 +176,7 @@ async fn transcode_media_into(
     ctx: Arc<ActionCtx>,
     from_path: &Path,
     to_format: &TranscodeInfo,
-) -> anyhow::Result<PathBuf> {
+) -> Result<PathBuf, TranscodeError> {
     trace!("Transcoding {from_path:?} with {to_format:?}");
 
     let to_extension = to_format.extension;
@@ -184,21 +184,16 @@ async fn transcode_media_into(
     let cache_folder = TempDir::absolute(
         ProjectConfig::cache_dir().join(format!("transcode-{}", time_thread_id())),
     )
-    .map_err(|e| anyhow!("Failed to create temporary directory: {e:?}"))?;
+    .map_err(TranscodeError::TempDir)?;
 
-    let cache_from_path = copy_file_to_cache_folder(cache_folder.path(), from_path).await?;
+    let cache_from_path = copy_file_to_cache_folder(&cache_folder, from_path).await?;
 
     let cache_to_path = {
         let path = cache_from_path.with_extension(to_extension);
 
         if path_has_extension(&path, to_extension) {
-            let new_file_name =
-                file_name_with_suffix_extension(&path, "transcoded").ok_or_else(|| {
-                    anyhow!(
-                        "Failed to get file name with suffix extension of {path:?}",
-                        path = path,
-                    )
-                })?;
+            let new_file_name = file_name_with_suffix_extension(&path, "transcoded")
+                .ok_or_else(|| TranscodeError::NoSuffixFileName(path.clone()))?;
             path.with_file_name(new_file_name)
         } else {
             path
@@ -257,38 +252,40 @@ async fn transcode_media_into(
                 new_path = new_file_path
             );
             if let Err(e) = fs::copy(&cache_to_path, &new_file_path).await {
-                return Err(anyhow!(
-                    "Failed to copy {from:?} to {to:?}: {e:?}",
-                    from = cache_to_path,
-                    to = new_file_path,
-                ));
+                return Err(TranscodeError::Copy(CopyFailed {
+                    from: cache_to_path,
+                    to: new_file_path,
+                    source: e,
+                }));
             }
 
             if new_file_path != from_path {
                 trace!("Deleting old file {path:?}", path = from_path);
-                if let Err(e) = move_to_trash(from_path) {
+                if let Err(e) = move_to_trash(from_path, &ctx.trash) {
                     debug!("Failed to delete {path:?}: {e:?}", path = from_path);
                 }
             }
 
             Ok(new_file_path)
         }
-        _ => Err(anyhow!(
-            "Failed transforming {from_path:?} into {to_extension}"
-        )),
+        Ok(_) | Err(_) => Err(TranscodeError::Transform(TransformFailed {
+            from: from_path.to_path_buf(),
+            to_extension: to_extension.to_string(),
+        })),
     }
 }
 
 async fn copy_file_to_cache_folder(
-    cache_folder: &Path,
+    cache_folder: &TempDir,
     file_path: &Path,
-) -> anyhow::Result<PathBuf> {
+) -> Result<PathBuf, TranscodeError> {
+    let cache_folder = cache_folder.path();
     trace!("Using {path:?} as cache folder", path = cache_folder);
 
     let cache_file_path = {
         let filename = file_path
             .file_name()
-            .ok_or_else(|| anyhow!("Failed to get file name of {path:?}", path = file_path))?;
+            .ok_or_else(|| TranscodeError::NoFileName(file_path.to_path_buf()))?;
 
         cache_folder.join(filename)
     };
@@ -298,13 +295,15 @@ async fn copy_file_to_cache_folder(
         from = file_path,
         to = cache_file_path,
     );
-    fs::copy(file_path, &cache_file_path).await.map_err(|e| {
-        anyhow!(
-            "Failed to copy {from:?} to {to:?}: {e:?}",
-            from = file_path,
-            to = cache_file_path,
-        )
-    })?;
+    fs::copy(file_path, &cache_file_path)
+        .await
+        .map_err(|source| {
+            TranscodeError::Copy(CopyFailed {
+                from: file_path.to_path_buf(),
+                to: cache_file_path.clone(),
+                source,
+            })
+        })?;
 
     Ok(cache_file_path)
 }
@@ -331,15 +330,20 @@ fn get_stream_of_type<'a>(
         .find(|s| s.codec_type.as_deref().is_some_and(|x| x == stream_type))
 }
 
+type HandleFn = fn(
+    Arc<ActionCtx>,
+    FfProbeResult,
+    Stream,
+) -> BoxFuture<'static, Result<PathBuf, TranscodeError>>;
+
 #[derive(Debug, Clone)]
-struct CodecHandler {
+struct CodecFixer {
     pub can_handle: fn(&str, &Stream) -> bool,
-    pub handle:
-        fn(Arc<ActionCtx>, FfProbeResult, Stream) -> BoxFuture<'static, anyhow::Result<PathBuf>>,
+    pub handle: HandleFn,
 }
 
-const CODEC_HANDLERS: &[CodecHandler] = &[
-    CodecHandler {
+const CODEC_HANDLERS: &[CodecFixer] = &[
+    CodecFixer {
         can_handle: |codec, _stream| matches!(codec, "mp3"),
         handle: |_ctx, file_format_info, _matched_stream| {
             Box::pin(async move {
@@ -354,7 +358,7 @@ const CODEC_HANDLERS: &[CodecHandler] = &[
             })
         },
     },
-    CodecHandler {
+    CodecFixer {
         can_handle: |codec, stream| {
             matches!(stream.codec_type.as_deref(), Some("audio")) && !matches!(codec, "mp3")
         },
@@ -365,7 +369,7 @@ const CODEC_HANDLERS: &[CodecHandler] = &[
             })
         },
     },
-    CodecHandler {
+    CodecFixer {
         can_handle: |codec, _stream| matches!(codec, "h264"),
         handle: |ctx, file_format_info, video_stream| {
             Box::pin(async move {
@@ -407,7 +411,7 @@ const CODEC_HANDLERS: &[CodecHandler] = &[
             })
         },
     },
-    CodecHandler {
+    CodecFixer {
         can_handle: |codec, _stream| matches!(codec, "mpeg4" | "vp8" | "vp9" | "av1" | "hevc"),
         handle: |ctx, file_format_info, _matched_stream| {
             Box::pin(async move {
@@ -417,7 +421,7 @@ const CODEC_HANDLERS: &[CodecHandler] = &[
             })
         },
     },
-    CodecHandler {
+    CodecFixer {
         can_handle: |codec, _stream| matches!(codec, "png" | "mjpeg" | "gif"),
         handle: |_ctx, file_format_info, _matched_stream| {
             Box::pin(async move {
@@ -432,7 +436,7 @@ const CODEC_HANDLERS: &[CodecHandler] = &[
             })
         },
     },
-    CodecHandler {
+    CodecFixer {
         can_handle: |codec, _stream| matches!(codec, "webp"),
         handle: |ctx, file_format_info, _matched_stream| {
             Box::pin(async move {
@@ -440,51 +444,28 @@ const CODEC_HANDLERS: &[CodecHandler] = &[
                 let img = image::open(&from_path)?;
                 let color = img.color();
 
-                match color {
-                    ColorType::Rgb8 | ColorType::Rgb16 | ColorType::Rgb32F => {
-                        trace!("Converting {path:?} into jpg", path = from_path);
-                        transcode_media_into(ctx, &from_path, &TranscodeInfo::jpg()).await
-                    }
-                    ColorType::Rgba8 | ColorType::Rgba16 | ColorType::Rgba32F => {
-                        trace!("Converting {path:?} into png", path = from_path);
-                        transcode_media_into(ctx, &from_path, &TranscodeInfo::png()).await
-                    }
+                if matches!(
+                    color,
+                    ColorType::Rgb8 | ColorType::Rgb16 | ColorType::Rgb32F
+                ) {
+                    trace!("Converting {path:?} into jpg", path = from_path);
+                    transcode_media_into(ctx, &from_path, &TranscodeInfo::jpg()).await
+                } else if matches!(
+                    color,
+                    ColorType::Rgba8 | ColorType::Rgba16 | ColorType::Rgba32F
+                ) {
+                    trace!("Converting {path:?} into png", path = from_path);
+                    transcode_media_into(ctx, &from_path, &TranscodeInfo::png()).await
+                } else {
+                    error!(
+                        "File {path:?} has unknown color type {color_type:?}",
+                        path = from_path,
+                        color_type = color,
+                    );
 
-                    color_type => {
-                        error!(
-                            "File {path:?} has unknown color type {color_type:?}",
-                            path = from_path,
-                            color_type = color_type,
-                        );
-
-                        Err(anyhow!(
-                            "File has an unknown color type ({color_type:?}), please report this \
-                             issue to the developers.",
-                            color_type = color_type,
-                        ))
-                    }
+                    Err(TranscodeError::UnknownColorType(color))
                 }
             })
         },
     },
 ];
-
-#[derive(Debug, Error)]
-pub enum MediaFormatsError {
-    #[error(transparent)]
-    FfProbeError(#[from] ffprobe::FfProbeError),
-    #[error("Failed to get media stream of {0:?}")]
-    NoMediaStream(PathBuf),
-    #[error("Failed to get codec of {0:?}")]
-    CodecName(PathBuf),
-    #[error(transparent)]
-    CodecFix(anyhow::Error),
-    #[error("File has an unknown codec ({0:?}), please report this issue to the developers.")]
-    UnknownCodec(String),
-}
-
-impl IntoFixerReturn for MediaFormatsError {
-    fn into_fixer_return(self) -> FixerReturn {
-        Err(FixerError::failed_fix(self))
-    }
-}

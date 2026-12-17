@@ -2,7 +2,9 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
+#[derive(derive_more::Debug)]
 pub struct TreeYielder {
+    #[debug(skip)]
     yield_value: Box<dyn Fn(&Value) -> bool>,
 }
 
@@ -23,7 +25,7 @@ impl TreeYielder {
     #[must_use]
     pub fn find_all<'a>(&'a self, obj: &'a Value) -> Vec<&'a Value> {
         let mut results = Vec::new();
-        let mut memo: HashSet<*const Value> = HashSet::new();
+        let mut memo = HashSet::new();
 
         self.find_all_values(obj, &mut results, &mut memo);
         results
@@ -31,7 +33,7 @@ impl TreeYielder {
 
     #[must_use]
     pub fn find_first<'a>(&'a self, obj: &'a Value) -> Option<&'a Value> {
-        let mut memo: HashSet<*const Value> = HashSet::new();
+        let mut memo = HashSet::new();
         self.find_first_value(obj, &mut memo)
     }
 
@@ -65,7 +67,7 @@ impl TreeYielder {
                     }
                 }
             }
-            _ => return None,
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => return None,
         }
 
         None

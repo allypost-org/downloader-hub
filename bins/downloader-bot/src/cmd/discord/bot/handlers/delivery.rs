@@ -1,11 +1,10 @@
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
-use app_helpers::temp_file::TempFile;
 use serenity::all::CreateMessage;
 use tracing::{trace, warn};
 
 use crate::cmd::{
-    _common::request_processor::PlatformDelivery,
+    _common::request_processor::{DownloadedFile, PlatformDelivery, UploadFailure},
     discord::bot::helpers::{file_group::send_attachment_groups, status_message::StatusMessage},
 };
 
@@ -30,15 +29,12 @@ impl PlatformDelivery for StatusMessage {
 
     async fn copy_files_to_owner_dir(
         &self,
-        files: &[(TempFile, Option<PathBuf>)],
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        files: &[DownloadedFile],
+    ) -> Result<(), std::io::Error> {
         copy_files_to_save_dir(files, self.bot().owner_download_dir()).await
     }
 
-    async fn send_batches(
-        &self,
-        files: &[(TempFile, Option<PathBuf>)],
-    ) -> Vec<(Option<PathBuf>, String)> {
+    async fn send_batches(&self, files: &[DownloadedFile]) -> Vec<UploadFailure> {
         let max_bytes = self.max_filesize();
 
         let reference = self.original_message_reference();
@@ -46,7 +42,9 @@ impl PlatformDelivery for StatusMessage {
         let http = Arc::clone(self.bot().bot());
 
         send_attachment_groups(
-            files.iter().map(|(f, n)| (f, n.as_ref())),
+            files
+                .iter()
+                .map(|file| (&file.file, file.suggested_name.as_ref())),
             max_bytes,
             move |group: Vec<serenity::all::CreateAttachment>| {
                 let reference = reference.clone();
@@ -64,7 +62,7 @@ impl PlatformDelivery for StatusMessage {
                         }
                         Err(e) => {
                             warn!(?e, "Failed to send attachment group");
-                            Err(format!("failed to upload to Discord: {e}"))
+                            Err(DiscordUploadFailed(Box::new(e)))
                         }
                     }
                 }
@@ -72,30 +70,38 @@ impl PlatformDelivery for StatusMessage {
         )
         .await
         .into_iter()
-        .map(|(path, err)| (Some(path), err))
+        .map(|f| UploadFailure {
+            path: Some(f.path),
+            error: f.error,
+        })
         .collect()
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("failed to upload to Discord: {0}")]
+struct DiscordUploadFailed(#[source] Box<serenity::Error>);
+
 #[tracing::instrument(skip_all)]
 async fn copy_files_to_save_dir(
-    fixed_file_paths: &[(TempFile, Option<PathBuf>)],
-    download_dir: Option<PathBuf>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let download_dir = match download_dir {
-        Some(x) => x,
-        None => return Ok(()),
+    files: &[DownloadedFile],
+    download_dir: Option<std::path::PathBuf>,
+) -> Result<(), std::io::Error> {
+    let Some(download_dir) = download_dir else {
+        return Ok(());
     };
 
-    for (file, suggested_name) in fixed_file_paths {
-        let file: &std::path::Path = file.as_ref();
+    for DownloadedFile {
+        file,
+        suggested_name,
+    } in files
+    {
+        let file = file.path();
         let file_name = suggested_name
             .as_ref()
-            .and_then(|n: &PathBuf| {
-                let p: &std::path::Path = n.as_ref();
-                p.file_name().map(std::borrow::ToOwned::to_owned)
-            })
-            .or_else(|| file.file_name().map(std::borrow::ToOwned::to_owned));
+            .and_then(|n| n.file_name())
+            .or_else(|| file.file_name())
+            .map(std::borrow::ToOwned::to_owned);
 
         let Some(file_name) = file_name else {
             continue;
@@ -103,7 +109,7 @@ async fn copy_files_to_save_dir(
         let dest = download_dir.join(file_name);
 
         trace!(?file, ?dest, "Copying file to download directory");
-        tokio::fs::copy(&file, &dest).await?;
+        tokio::fs::copy(file, &dest).await?;
         trace!(?file, ?dest, "Copied file to download directory");
     }
 

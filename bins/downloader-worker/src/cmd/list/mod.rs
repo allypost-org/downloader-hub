@@ -3,17 +3,15 @@ use std::sync::Arc;
 use app_actions::Actions;
 use config::{CmdList, ListConfig};
 
-use super::CmdResult;
-
 pub mod config;
 
-#[allow(clippy::unnecessary_wraps)]
-pub fn run(config: ListConfig) -> CmdResult {
+pub fn run(config: ListConfig) {
     let actions = Actions::new(
         Arc::new(app_actions::ActionCtx::new(
             config.endpoint,
             config.dependency_paths,
             config.request,
+            app_config::common::TrashConfig::default(),
         )),
         config.disabled_entries.entries,
     );
@@ -26,8 +24,6 @@ pub fn run(config: ListConfig) -> CmdResult {
     }
     .into_iter()
     .for_each(|x| println!("{}", x));
-
-    Ok(())
 }
 
 fn list_actions(actions: &Actions) -> Vec<String> {

@@ -1,6 +1,6 @@
 use std::process::Stdio;
 
-use app_helpers::{file_type, trash::move_to_trash};
+use app_helpers::fs::{file_type, trash::move_to_trash};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tracing::{debug, warn};
@@ -8,7 +8,8 @@ use tracing::{debug, warn};
 use crate::{
     ActionCtx,
     fixers::{
-        FixRequest, FixResult, Fixer, FixerError, FixerReturn, common::crop_filter::CropFilter,
+        FixRequest, FixResult, Fixer, FixerError, FixerReturn,
+        common::{FixFailure, command::CmdError, crop_filter::CropFilter},
     },
 };
 
@@ -76,17 +77,13 @@ impl Fixer for CropImage {
         let output = cmd
             .output()
             .await
-            .map_err(|e| FixerError::CommandError(e.into()))?;
+            .map_err(|e| FixerError::CommandError(CmdError::Run(e)))?;
 
         if !output.status.success() {
             debug!(status = ?output.status, "Failed to crop image");
-            return Err(FixerError::CommandError(
-                anyhow::anyhow!(format!(
-                    "Imagemagick returned an error: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                ))
-                .into(),
-            ));
+            return Err(FixerError::CommandError(CmdError::Imagemagick(
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )));
         }
 
         if !output_file_path.exists() {
@@ -94,16 +91,12 @@ impl Fixer for CropImage {
                 path = ?output_file_path,
                 "Imagemagick did not create the output file",
             );
-            return Err(FixerError::FailedFix(
-                anyhow::anyhow!(format!(
-                    "Imagemagick finished but the output file {path:?} does not exist",
-                    path = output_file_path,
-                ))
-                .into(),
-            ));
+            return Err(FixerError::FailedFix(FixFailure::CropImage(
+                CmdError::ImagemagickNoOutput(output_file_path),
+            )));
         }
 
-        if let Err(e) = move_to_trash(input_file_path) {
+        if let Err(e) = move_to_trash(input_file_path, &ctx.trash) {
             warn!(file = ?input_file_path, ?e, "Failed to move file to trash");
         }
 

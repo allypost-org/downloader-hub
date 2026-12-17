@@ -3,13 +3,13 @@ use std::{sync::Arc, time::Duration};
 use app_config::common::{
     PeerCommsBotConfig, PeerCommsBotTicketConfig, PeerCommsBotTicketFromApiConfig,
 };
-use app_helpers::futures::retry_future::{RetryConfig, run_retried};
+use app_helpers::futures::retry_future::{RetryConfig, RetryExhausted, run_retried};
 use app_peer_comms::{
-    PeeringEndpoint,
-    rpc::request::Capabilities,
+    EndpointBuildError, PeeringEndpoint,
+    rpc::{AuthenticateError, request::Capabilities},
     ticket::{
-        Ticket,
-        targeted::{TargetedTicket, TicketTarget},
+        FetchJoinTicketError, Ticket,
+        targeted::{TargetedTicket, TargetedTicketError, TicketTarget},
     },
 };
 use tracing::{debug, error, trace, warn};
@@ -19,17 +19,35 @@ use crate::peering::rpc::RpcClient;
 pub mod reconnect;
 pub mod rpc;
 
+#[derive(Debug, thiserror::Error)]
+pub enum InitPeeringError {
+    #[error("Failed to get ticket: {0}")]
+    Ticket(#[from] RetryExhausted<TicketError>),
+    #[error(transparent)]
+    Peering(#[from] EndpointBuildError),
+    #[error("Failed to authenticate irpc session: {0}")]
+    Auth(#[from] AuthenticateError),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum TicketError {
+    #[error("Invalid ticket: {0}")]
+    Parse(#[from] TargetedTicketError),
+    #[error("Failed to fetch join ticket: {0}")]
+    Fetch(#[from] FetchJoinTicketError),
+}
+
 pub async fn init_peering_endpoint(
     config: PeerCommsBotConfig,
     capabilities: Capabilities,
-) -> Result<Arc<RpcClient>, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Arc<RpcClient>, InitPeeringError> {
     let ticket = run_retried(
         "Get ticket",
         Box::new({
             let ticket = config.ticket.clone();
             move || get_ticket(ticket.clone())
         }),
-        RetryConfig::new()
+        RetryConfig::default()
             .with_retry_delays(Arc::from([
                 Duration::from_millis(300),
                 Duration::from_millis(500),
@@ -44,7 +62,7 @@ pub async fn init_peering_endpoint(
             .with_reset_retries_after(Some(Duration::from_mins(3))),
     )
     .await
-    .1?;
+    .result?;
 
     let central_addr = ticket.main.clone();
 
@@ -77,7 +95,7 @@ pub async fn init_peering_endpoint(
         Ok(rpc) => rpc,
         Err(e) => {
             error!(target: PeeringEndpoint::trace_span_name(), ?e, "Failed to authenticate irpc session");
-            return Err(e);
+            return Err(e.into());
         }
     };
 
@@ -98,7 +116,7 @@ fn spawn_heartbeat(rpc: Arc<RpcClient>) {
                 }
                 continue;
             }
-            match rpc.get_log_settings().await {
+            match rpc.log_settings().await {
                 Ok(app_peer_comms::rpc::request::LogSettingsResult::Ok(settings)) => {
                     let settings = app_logger::LogFilterSettings {
                         console: settings.console,
@@ -115,21 +133,21 @@ fn spawn_heartbeat(rpc: Arc<RpcClient>) {
     });
 }
 
-async fn get_ticket(
-    config: PeerCommsBotTicketConfig,
-) -> Result<Ticket, Box<dyn std::error::Error + Send + Sync>> {
+async fn get_ticket(config: PeerCommsBotTicketConfig) -> Result<Ticket, TicketError> {
     if let Some(ticket_config) = config.ticket {
         trace!(target: PeeringEndpoint::trace_span_name(), ?ticket_config, "Parsing ticket from config");
-        let ticket: Ticket =
-            TargetedTicket::from_str(&ticket_config.ticket, TicketTarget::Bot).map(Into::into)?;
+        let ticket = Ticket::from(TargetedTicket::from_str(
+            &ticket_config.ticket,
+            TicketTarget::Bot,
+        )?);
         return Ok(ticket);
     }
 
-    fetch_ticket_from_api(config.api).await
+    Ok(fetch_ticket_from_api(config.api).await?)
 }
 
 pub async fn fetch_ticket_from_api(
     api: PeerCommsBotTicketFromApiConfig,
-) -> Result<Ticket, Box<dyn std::error::Error + Send + Sync>> {
-    Ok(app_peer_comms::ticket::fetch_join_ticket(&api.url, &api.key, TicketTarget::Bot).await?)
+) -> Result<Ticket, FetchJoinTicketError> {
+    app_peer_comms::ticket::fetch_join_ticket(&api.url, &api.key, TicketTarget::Bot).await
 }

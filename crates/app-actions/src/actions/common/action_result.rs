@@ -70,12 +70,6 @@ impl From<String> for ActionResultData {
     }
 }
 
-impl From<&String> for ActionResultData {
-    fn from(value: &String) -> Self {
-        Self::Text(value.clone())
-    }
-}
-
 impl From<&str> for ActionResultData {
     fn from(value: &str) -> Self {
         Self::Text(value.to_string())

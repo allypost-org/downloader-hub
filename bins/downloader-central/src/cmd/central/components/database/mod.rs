@@ -4,12 +4,15 @@ use std::{
 };
 
 use app_database::api::log_settings::{LogSettingsScope, resolve_log_settings};
-use app_helpers::futures::retry_future::{RetryConfig, keep_running};
-use futures::StreamExt;
+use app_helpers::futures::retry_future::{RetriedOutcome, RetryConfig, keep_running};
+use futures::{FutureExt, StreamExt};
 use tokio::task::JoinSet;
 use tracing::{debug, info, trace, warn};
 
 use super::state::SharedCentralState;
+
+mod restrictions;
+mod revocation;
 
 pub(super) static RETRY_DELAYS: LazyLock<Arc<[Duration]>> = LazyLock::new(|| {
     [
@@ -27,91 +30,104 @@ pub(super) static RETRY_DELAYS: LazyLock<Arc<[Duration]>> = LazyLock::new(|| {
 
 static FIVE_MINS: Duration = Duration::from_mins(5);
 
+fn spawn_watcher<F, Fut>(js: &mut JoinSet<super::ComponentExit>, name: &'static str, f: F)
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = super::ComponentResult> + Send + 'static,
+{
+    js.spawn(
+        keep_running(
+            name,
+            Box::new(f),
+            RetryConfig::default()
+                .with_retry_delays(RETRY_DELAYS.clone())
+                .with_reset_retries_after(Some(FIVE_MINS)),
+        )
+        .map(|RetriedOutcome { name, result }| super::ComponentExit { name, result }),
+    );
+}
+
 pub async fn run(state: SharedCentralState) -> super::ComponentResult {
     info!("Component ready");
 
-    let mut js: JoinSet<(&'static str, super::ComponentResult)> = JoinSet::new();
+    let mut js = JoinSet::<super::ComponentExit>::new();
 
-    js.spawn(keep_running(
+    spawn_watcher(
+        &mut js,
         "Database::available_work_watcher",
-        {
+        Box::new({
             let state = state.clone();
-            Box::new(move || {
+            move || {
                 let state = state.clone();
                 run_available_work_watcher(state)
-            })
-        },
-        RetryConfig::new()
-            .with_retry_delays(RETRY_DELAYS.clone())
-            .with_reset_retries_after(Some(FIVE_MINS)),
-    ));
+            }
+        }),
+    );
 
-    js.spawn(keep_running(
+    spawn_watcher(
+        &mut js,
         "Database::log_settings_watcher",
-        {
+        Box::new({
             let state = state.clone();
-            Box::new(move || {
+            move || {
                 let state = state.clone();
                 run_log_settings_watcher(state)
-            })
-        },
-        RetryConfig::new()
-            .with_retry_delays(RETRY_DELAYS.clone())
-            .with_reset_retries_after(Some(FIVE_MINS)),
-    ));
+            }
+        }),
+    );
 
-    js.spawn(keep_running(
+    spawn_watcher(
+        &mut js,
         "Database::secrets_watcher",
-        {
+        Box::new({
             let state = state.clone();
-            Box::new(move || {
+            move || {
                 let state = state.clone();
                 run_secrets_watcher(state)
-            })
-        },
-        RetryConfig::new()
-            .with_retry_delays(RETRY_DELAYS.clone())
-            .with_reset_retries_after(Some(FIVE_MINS)),
-    ));
+            }
+        }),
+    );
 
-    js.spawn(keep_running(
+    spawn_watcher(
+        &mut js,
         "Database::revocation_watcher",
-        {
+        Box::new({
             let state = state.clone();
-            Box::new(move || {
+            move || {
                 let state = state.clone();
                 async move {
                     trace!("Starting authed revocation watcher");
-                    super::rpc::run_revocation_watcher(state).await
+                    revocation::run(state).await
                 }
-            })
-        },
-        RetryConfig::new()
-            .with_retry_delays(RETRY_DELAYS.clone())
-            .with_reset_retries_after(Some(FIVE_MINS)),
-    ));
+            }
+        }),
+    );
 
-    js.spawn(keep_running(
+    spawn_watcher(
+        &mut js,
         "Database::restrictions_watcher",
-        {
+        Box::new({
             let state = state.clone();
-            Box::new(move || {
+            move || {
                 let state = state.clone();
                 async move {
                     trace!("Starting restrictions watcher");
-                    super::rpc::run_restrictions_watcher(state).await
+                    restrictions::run(state).await
                 }
-            })
-        },
-        RetryConfig::new()
-            .with_retry_delays(RETRY_DELAYS.clone())
-            .with_reset_retries_after(Some(FIVE_MINS)),
-    ));
+            }
+        }),
+    );
 
     if let Some(res) = js.join_next().await {
-        let (name, outcome) = match res {
-            Ok((name, Ok(()))) => (name, "exited unexpectedly"),
-            Ok((name, Err(e))) => {
+        match res {
+            Ok(super::ComponentExit {
+                name,
+                result: Ok(()),
+            }) => warn!("{name} exited unexpectedly; restarting component"),
+            Ok(super::ComponentExit {
+                name,
+                result: Err(e),
+            }) => {
                 warn!(?e, "{name} task failed; restarting component");
                 return Ok(());
             }
@@ -119,8 +135,7 @@ pub async fn run(state: SharedCentralState) -> super::ComponentResult {
                 warn!(?e, "Database component task panicked; restarting");
                 return Ok(());
             }
-        };
-        warn!("{name} {outcome}; restarting component");
+        }
     }
 
     Ok(())

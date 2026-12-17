@@ -13,7 +13,7 @@ pub mod youtube;
 
 use std::sync::{Arc, LazyLock};
 
-use super::{ExtractInfoRequest, ExtractedInfo, Extractor};
+use super::{ExtractInfoRequest, ExtractedInfo, Extractor, ExtractorError};
 
 pub type ExtractorEntry = Arc<dyn Extractor + Sync + Send>;
 

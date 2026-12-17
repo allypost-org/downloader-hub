@@ -1,15 +1,11 @@
-use std::{
-    path::{Path, PathBuf},
-    process::Stdio,
-};
+use std::{path::PathBuf, process::Stdio};
 
-use app_helpers::temp_dir::TempDir;
+use app_helpers::fs::temp_dir::TempDir;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 use tokio::{fs, process::Command};
 
 use super::{Action, ActionError, ActionRequest, ActionResult};
-use crate::ActionCtx;
+use crate::{ActionCtx, actions::SplitScenesError};
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct SplitScenes;
@@ -36,22 +32,13 @@ impl Action for SplitScenes {
         ctx: &ActionCtx,
         request: &ActionRequest,
     ) -> Result<ActionResult, ActionError> {
-        do_split_video_into_scenes(ctx, &request.file_path, &request.output_dir)
-            .await
-            .map(|x| ActionResult::paths(request, x))
+        split_into_scenes(
+            ctx,
+            SplitVideoConfig::new(request.output_dir.clone(), request.file_path.clone()),
+        )
+        .await
+        .map(|x| ActionResult::paths(request, x))
     }
-}
-
-async fn do_split_video_into_scenes(
-    ctx: &ActionCtx,
-    file_path: &Path,
-    output_dir: &Path,
-) -> Result<Vec<PathBuf>, ActionError> {
-    split_into_scenes(
-        ctx,
-        SplitVideoConfig::new(output_dir.to_path_buf(), file_path.to_path_buf()),
-    )
-    .await
 }
 
 #[derive(Debug, Clone)]
@@ -63,10 +50,10 @@ pub struct SplitVideoConfig {
 
 impl SplitVideoConfig {
     #[must_use]
-    pub const fn new(download_dir: PathBuf, file_path: PathBuf) -> Self {
+    pub fn new(download_dir: impl Into<PathBuf>, file_path: impl Into<PathBuf>) -> Self {
         Self {
-            download_dir,
-            file_path,
+            download_dir: download_dir.into(),
+            file_path: file_path.into(),
             file_template: None,
         }
     }
@@ -87,8 +74,8 @@ async fn split_into_scenes(
         None => return Err(SplitScenesError::ScenedetectNotFound.into()),
     };
 
-    let temp_dir = TempDir::in_tmp_with_prefix("split-scenes")
-        .map_err(|x| SplitScenesError::TempDirCreate(x.into()))?;
+    let temp_dir =
+        TempDir::in_tmp_with_prefix("split-scenes").map_err(SplitScenesError::TempDirCreate)?;
 
     let mut cmd = Command::new(scenedetect_path);
     let cmd = cmd
@@ -144,24 +131,4 @@ async fn split_into_scenes(
     };
 
     Ok(scenes)
-}
-
-#[derive(Debug, Error)]
-pub enum SplitScenesError {
-    #[error("Error while creating temp dir: {0:?}")]
-    TempDirCreate(anyhow::Error),
-    #[error("Error while reading temp dir: {0:?}")]
-    TempDirRead(std::io::Error),
-    #[error("Scenedetect not found")]
-    ScenedetectNotFound,
-    #[error("Error while running scenedetect: {0}")]
-    ScenedetectRun(std::io::Error),
-    #[error("Scenedetect exited with error code {0:?}")]
-    ScenedetectExited(Option<i32>),
-}
-
-impl From<SplitScenesError> for ActionError {
-    fn from(val: SplitScenesError) -> Self {
-        Self::FailedAction(val.into())
-    }
 }

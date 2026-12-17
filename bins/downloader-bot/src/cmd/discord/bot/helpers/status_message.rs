@@ -14,7 +14,6 @@ use tracing::{debug, trace, warn};
 use super::super::discord_bot::DiscordBot;
 
 #[derive(Clone, Serialize, Deserialize)]
-#[allow(clippy::struct_field_names)]
 pub struct StatusMessage {
     channel_id: ChannelId,
     msg_id: MessageId,
@@ -218,12 +217,10 @@ impl StatusMessage {
     }
 
     const fn is_unknown_message_err(res: &Result<Message, serenity::Error>) -> bool {
-        match res {
-            Err(serenity::Error::Http(HttpError::UnsuccessfulRequest(err))) => {
-                err.status_code.as_u16() == 404 || err.error.code == 10008
-            }
-            _ => false,
-        }
+        let Err(serenity::Error::Http(HttpError::UnsuccessfulRequest(err))) = res else {
+            return false;
+        };
+        err.status_code.as_u16() == 404 || err.error.code == 10008
     }
 
     const fn unknown_message_err() -> serenity::Error {

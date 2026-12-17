@@ -1,0 +1,22 @@
+% The admin SPA talks to its API through TanStack Query, using the factories in
+% `lib/queries/*` (see `query-options-factories`), which call `request` from
+% `lib/api.ts`. That module's `send` is the one place that calls `fetch`; it
+% sets the credentials, CSRF header, timeout and error envelope.
+%
+% Add a factory instead of calling `fetch`, or say why with
+% `semguard: -no-plain-fetch`.
+spa_file(File) :-
+    ts:file(File),
+    startsWith(File, "bins/downloader-admin/frontend/src/").
+
+plain_fetch(File, Line) :-
+    ref(_, "fetch", "call", File, Line),
+    spa_file(File),
+    File != "bins/downloader-admin/frontend/src/lib/api.ts".
+
+% `window.fetch(...)` / `globalThis.fetch(...)`.
+plain_fetch(File, Line) :-
+    ts:method_call(_, "fetch", File, Line),
+    spa_file(File).
+
+plain_fetch(File, Line)

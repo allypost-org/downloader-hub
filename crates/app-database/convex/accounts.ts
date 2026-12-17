@@ -37,6 +37,18 @@ const accountPlaceInput = v.object({
   ]),
 });
 
+// Lookups run concurrently, so a key repeated within one batch would otherwise
+// insert twice. Keeping the last entry matches sequential last-write-wins.
+function lastByPlatformId<T extends { platform: string; platformId: string }>(
+  items: T[],
+): T[] {
+  return [
+    ...new Map(
+      items.map((item) => [`${item.platform}:${item.platformId}`, item]),
+    ).values(),
+  ];
+}
+
 export const upsert = mutation({
   args: {
     users: v.array(accountUserInput),
@@ -49,65 +61,67 @@ export const upsert = mutation({
   handler: async (ctx, args) => {
     const now = BigInt(Date.now());
 
-    let usersTouched = 0n;
-    for (const user of args.users) {
-      const existing = await ctx.db
-        .query(accountUserId)
-        .withIndex("by_platform_id", (q) =>
-          q.eq("platform", user.platform).eq("platformId", user.platformId),
-        )
-        .first();
+    await Promise.all(
+      lastByPlatformId(args.users).map(async (user) => {
+        const existing = await ctx.db
+          .query(accountUserId)
+          .withIndex("by_platform_id", (q) =>
+            q.eq("platform", user.platform).eq("platformId", user.platformId),
+          )
+          .first();
 
-      if (existing) {
-        await ctx.db.patch(existing._id, {
-          username: user.username,
-          displayName: user.displayName,
-          isBot: user.isBot,
-          lastSeen: now,
-        });
-      } else {
-        await ctx.db.insert(accountUserId, {
-          platform: user.platform,
-          platformId: user.platformId,
-          username: user.username,
-          displayName: user.displayName,
-          isBot: user.isBot,
-          lastSeen: now,
-        });
-      }
-      usersTouched += 1n;
-    }
+        if (existing) {
+          await ctx.db.patch(existing._id, {
+            username: user.username,
+            displayName: user.displayName,
+            isBot: user.isBot,
+            lastSeen: now,
+          });
+        } else {
+          await ctx.db.insert(accountUserId, {
+            platform: user.platform,
+            platformId: user.platformId,
+            username: user.username,
+            displayName: user.displayName,
+            isBot: user.isBot,
+            lastSeen: now,
+          });
+        }
+      }),
+    );
+    const usersTouched = BigInt(args.users.length);
 
-    let placesTouched = 0n;
-    for (const place of args.places) {
-      const existing = await ctx.db
-        .query(accountPlaceId)
-        .withIndex("by_platform_id", (q) =>
-          q.eq("platform", place.platform).eq("platformId", place.platformId),
-        )
-        .first();
+    await Promise.all(
+      lastByPlatformId(args.places).map(async (place) => {
+        const existing = await ctx.db
+          .query(accountPlaceId)
+          .withIndex("by_platform_id", (q) =>
+            q.eq("platform", place.platform).eq("platformId", place.platformId),
+          )
+          .first();
 
-      if (existing) {
-        await ctx.db.patch(existing._id, {
-          kind: place.kind,
-          name: place.name,
-          username: place.username,
-          parentPlatformId: place.parentPlatformId,
-          lastSeen: now,
-        });
-      } else {
-        await ctx.db.insert(accountPlaceId, {
-          platform: place.platform,
-          platformId: place.platformId,
-          kind: place.kind,
-          name: place.name,
-          username: place.username,
-          parentPlatformId: place.parentPlatformId,
-          lastSeen: now,
-        });
-      }
-      placesTouched += 1n;
-    }
+        if (existing) {
+          await ctx.db.patch(existing._id, {
+            kind: place.kind,
+            name: place.name,
+            username: place.username,
+            parentPlatformId: place.parentPlatformId,
+            lastSeen: now,
+          });
+        } else {
+          await ctx.db.insert(accountPlaceId, {
+            platform: place.platform,
+            platformId: place.platformId,
+            kind: place.kind,
+            name: place.name,
+            username: place.username,
+            parentPlatformId: place.parentPlatformId,
+            lastSeen: now,
+          });
+        }
+      }),
+    );
+    const placesTouched = BigInt(args.places.length);
 
     return { users: usersTouched, places: placesTouched };
   },

@@ -6,14 +6,18 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use app_helpers::{file_size, id::time_id, temp_dir::TempDir, temp_file::TempFile};
+use app_helpers::{
+    fs::{file_size, temp_dir::TempDir, temp_file::TempFile},
+    id::time_id,
+};
 use http::header;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tracing::{debug, trace};
 
 use super::{
-    DownloadRequest, DownloadResult, Downloader, DownloaderError, DownloaderReturn, generic,
+    DownloadRequest, DownloadResult, Downloader, DownloaderError, DownloaderReturn,
+    ExceededMaxFilesize, generic,
 };
 use crate::{ActionCtx, downloaders::DownloaderOptions};
 
@@ -46,7 +50,7 @@ impl Downloader for YtDlp {
 }
 
 impl YtDlp {
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     pub async fn download_one(
         &self,
         ctx: &ActionCtx,
@@ -179,29 +183,34 @@ impl YtDlp {
         let new_file_path = match cmd_output {
             Ok(process::Output {
                 stdout,
-                stderr: _,
-                status,
-            }) if status.success() => {
-                let output = String::from_utf8(stdout).map_err(|e| {
-                    DownloaderError::Error(format!("Failed to convert output to UTF-8: {e:?}"))
-                })?;
-                let output_path = PathBuf::from(output.trim());
-
-                if !output_path.exists() {
-                    return Err(missing_file_err(&opts));
-                }
-
-                debug!("yt-dlp successful download to file: {:?}", output_path);
-                output_path
-            }
-            Ok(process::Output {
-                stdout: _,
                 stderr,
-                status: _,
-            }) if is_image_error(stderr.clone()) => {
-                return generic::Generic.download(ctx, request).await;
+                status,
+            }) => {
+                if status.success() {
+                    let output = String::from_utf8(stdout).map_err(|e| {
+                        DownloaderError::Error(format!("Failed to convert output to UTF-8: {e:?}"))
+                    })?;
+                    let output_path = PathBuf::from(output.trim());
+
+                    if !output_path.exists() {
+                        return Err(missing_file_err(&opts));
+                    }
+
+                    debug!("yt-dlp successful download to file: {:?}", output_path);
+                    output_path
+                } else if is_image_error(stderr.clone()) {
+                    return generic::Generic.download(ctx, request).await;
+                } else {
+                    return Err(DownloaderError::Error(format!(
+                        "yt-dlp failed downloading item: status {status:?} stdout {stdout:?} \
+                         stderr {stderr:?}",
+                        status = status,
+                        stdout = String::from_utf8_lossy(&stdout),
+                        stderr = String::from_utf8_lossy(&stderr),
+                    )));
+                }
             }
-            _ => {
+            Err(_) => {
                 return Err(DownloaderError::Error(format!(
                     "yt-dlp failed downloading item: {cmd_output:?}"
                 )));
@@ -216,11 +225,13 @@ impl YtDlp {
             .download_dir()
             .join(new_file_path.file_name().unwrap_or_default());
 
-        std::fs::copy(&new_file_path, &final_file_path).map_err(|e| {
-            DownloaderError::Error(format!(
-                "Failed to copy file from {new_file_path:?} to {final_file_path:?}: {e:?}"
-            ))
-        })?;
+        tokio::fs::copy(&new_file_path, &final_file_path)
+            .await
+            .map_err(|e| {
+                DownloaderError::Error(format!(
+                    "Failed to copy file from {new_file_path:?} to {final_file_path:?}: {e:?}"
+                ))
+            })?;
 
         Ok(DownloadResult {
             request: request.clone(),
@@ -272,8 +283,10 @@ fn get_output_template<S: Into<PathBuf>>(download_dir: S) -> PathBuf {
 fn missing_file_err(opts: &YtDlpOptions) -> DownloaderError {
     opts.max_filesize.map_or_else(
         || DownloaderError::Error("yt-dlp finished but file does not exist.".to_string()),
-        |limit| DownloaderError::ExceedsMaxFilesize {
-            limit: size::Size::from_bytes(limit),
+        |limit| {
+            DownloaderError::ExceedsMaxFilesize(ExceededMaxFilesize {
+                limit: size::Size::from_bytes(limit),
+            })
         },
     )
 }

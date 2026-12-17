@@ -23,10 +23,34 @@ impl Broadcast {
 #[derive(Debug, Clone)]
 pub enum BroadcastData {
     Global(CreateMessage),
-    ToChannel(ChannelId, CreateMessage),
-    Reply(Message, CreateMessage),
-    Edit(Message, EditMessage),
-    Reaction(Message, ReactionType),
+    ToChannel(ChannelBroadcast),
+    Reply(ReplyBroadcast),
+    Edit(EditBroadcast),
+    Reaction(ReactionBroadcast),
+}
+
+#[derive(Debug, Clone)]
+pub struct ChannelBroadcast {
+    pub channel_id: ChannelId,
+    pub message: CreateMessage,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReplyBroadcast {
+    pub message: Message,
+    pub reply: CreateMessage,
+}
+
+#[derive(Debug, Clone)]
+pub struct EditBroadcast {
+    pub message: Message,
+    pub edit: EditMessage,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReactionBroadcast {
+    pub message: Message,
+    pub reaction: ReactionType,
 }
 
 impl From<CreateMessage> for BroadcastData {
@@ -37,25 +61,37 @@ impl From<CreateMessage> for BroadcastData {
 
 impl From<(ChannelId, CreateMessage)> for BroadcastData {
     fn from(value: (ChannelId, CreateMessage)) -> Self {
-        Self::ToChannel(value.0, value.1)
+        Self::ToChannel(ChannelBroadcast {
+            channel_id: value.0,
+            message: value.1,
+        })
     }
 }
 
 impl From<(Message, CreateMessage)> for BroadcastData {
     fn from(value: (Message, CreateMessage)) -> Self {
-        Self::Reply(value.0, value.1)
+        Self::Reply(ReplyBroadcast {
+            message: value.0,
+            reply: value.1,
+        })
     }
 }
 
 impl From<(Message, EditMessage)> for BroadcastData {
     fn from(value: (Message, EditMessage)) -> Self {
-        Self::Edit(value.0, value.1)
+        Self::Edit(EditBroadcast {
+            message: value.0,
+            edit: value.1,
+        })
     }
 }
 
 impl From<(Message, ReactionType)> for BroadcastData {
     fn from(value: (Message, ReactionType)) -> Self {
-        Self::Reaction(value.0, value.1)
+        Self::Reaction(ReactionBroadcast {
+            message: value.0,
+            reaction: value.1,
+        })
     }
 }
 

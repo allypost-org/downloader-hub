@@ -1,11 +1,14 @@
 use std::sync::LazyLock;
 
-use node_info::{NodeInfo, get_node_info};
+use node_info::{NodeInfo, fetch_node_info};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, trace, warn};
 
-use super::{ExtractInfoRequest, ExtractedInfo, Extractor};
-use crate::{ActionCtx, extractors::ExtractedUrlInfo};
+use super::{ExtractInfoRequest, ExtractedInfo, Extractor, ExtractorError};
+use crate::{
+    ActionCtx,
+    extractors::{ActivityPubError, ExtractedUrlInfo, NoHandlerForSoftware},
+};
 
 pub mod mastodon;
 pub mod misskey;
@@ -23,11 +26,8 @@ impl Extractor for ActivityPub {
 
     async fn can_handle(&self, request: &ExtractInfoRequest) -> bool {
         let url = request.url.to_string();
-        let info = match get_node_info(&url).await {
-            Ok(info) => info,
-            Err(_) => {
-                return false;
-            }
+        let Ok(info) = fetch_node_info(&url).await else {
+            return false;
         };
 
         HANDLERS
@@ -39,21 +39,18 @@ impl Extractor for ActivityPub {
         &self,
         ctx: &ActionCtx,
         request: &ExtractInfoRequest,
-    ) -> Result<ExtractedInfo, String> {
+    ) -> Result<ExtractedInfo, ExtractorError> {
         let mut maybe_post_url = request.url.to_string();
         let mut seen_urls = vec![];
 
         'outer: while seen_urls.len() < 10 {
             debug!(url = ?maybe_post_url, "Handling URL");
             if seen_urls.contains(&maybe_post_url) {
-                return Err(format!(
-                    "URL loop detected ({}). Aborting.",
-                    seen_urls.join(" -> ")
-                ));
+                return Err(ActivityPubError::UrlLoop(seen_urls.join(" -> ")).into());
             }
             seen_urls.push(maybe_post_url.clone());
 
-            let info = get_node_info(&maybe_post_url).await?;
+            let info = fetch_node_info(&maybe_post_url).await?;
             trace!(?info, "Got node info");
 
             for handler in HANDLERS.iter() {
@@ -78,28 +75,32 @@ impl Extractor for ActivityPub {
                         trace!(?urls, "Got URLs");
                         return Ok(ExtractedInfo::from_urls(request, urls));
                     }
-                    HandleResult::Delegated { url } => {
-                        debug!(?url, "Delegating to another handler");
-                        maybe_post_url = url;
+                    HandleResult::Delegated(delegation) => {
+                        debug!(url = ?delegation.url, "Delegating to another handler");
+                        maybe_post_url = delegation.url;
                         continue 'outer;
                     }
                 }
             }
 
-            return Err(format!(
-                "No handler found for {:?} on {} version {}",
-                maybe_post_url, info.software.name, info.software.version
-            ));
+            return Err(
+                ActivityPubError::NoHandlerForSoftware(NoHandlerForSoftware {
+                    url: maybe_post_url,
+                    software: info.software.name,
+                    version: info.software.version,
+                })
+                .into(),
+            );
         }
 
-        Err(format!("No handler found for {:?}", maybe_post_url))
+        Err(ActivityPubError::NoHandler(maybe_post_url).into())
     }
 }
 
-static HANDLERS: LazyLock<Vec<Box<dyn APHandler>>> = LazyLock::new(handlers);
+static HANDLERS: LazyLock<Vec<Box<dyn APResolver>>> = LazyLock::new(handlers);
 
 #[async_trait::async_trait]
-trait APHandler: std::fmt::Debug + Send + Sync {
+trait APResolver: std::fmt::Debug + Send + Sync {
     fn can_handle(&self, info: &NodeInfo, url: &str) -> bool;
 
     async fn handle(
@@ -107,18 +108,20 @@ trait APHandler: std::fmt::Debug + Send + Sync {
         ctx: &ActionCtx,
         info: &NodeInfo,
         url: &str,
-    ) -> Result<HandleResult, String>;
+    ) -> Result<HandleResult, ActivityPubError>;
 }
 
 #[derive(Debug)]
 enum HandleResult {
     Handled(Vec<ExtractedUrlInfo>),
-    Delegated { url: String },
+    Delegated(Delegation),
 }
 
-fn handlers() -> Vec<Box<dyn APHandler>> {
-    vec![
-        Box::new(mastodon::MastodonHandler),
-        Box::new(misskey::MisskeyHandler),
-    ]
+#[derive(Debug)]
+struct Delegation {
+    url: String,
+}
+
+fn handlers() -> Vec<Box<dyn APResolver>> {
+    vec![Box::new(mastodon::Mastodon), Box::new(misskey::Misskey)]
 }

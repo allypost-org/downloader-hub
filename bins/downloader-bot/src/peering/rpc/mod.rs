@@ -6,31 +6,60 @@ use app_peer_comms::{
     IrohEndpointAddr, PeeringEndpoint, irpc,
     message::v1::{
         central::{
-            ack_delivery_result::WorkRequestAckResult, add_errors_result::AddErrorsResult,
-            complete_account_refresh_result::CompleteAccountRefreshResult,
-            create_result::CreateResult, fail_delivery_result::WorkRequestFailDeliveryResult,
-            fail_result::FailResult, finish_delivery_result::WorkRequestFinishDeliveryResult,
-            finish_result::FinishResult,
-            get_account_refresh_item_result::GetAccountRefreshItemResult,
-            release_delivery_result::WorkRequestReleaseDeliveryResult, take_result::FreeResult,
+            results::{
+                ack_delivery_result::WorkRequestAckResult, add_errors_result::AddErrorsResult,
+                complete_account_refresh_result::CompleteAccountRefreshResult,
+                create_result::CreateResult, fail_delivery_result::WorkRequestFailDeliveryResult,
+                fail_result::FailResult, finish_delivery_result::WorkRequestFinishDeliveryResult,
+                finish_result::FinishResult,
+                get_account_refresh_item_result::GetAccountRefreshItemResult,
+                release_delivery_result::WorkRequestReleaseDeliveryResult, take_result::FreeResult,
+            },
             work_request_snapshot::WorkRequestSnapshot,
             work_request_watch_event::WorkRequestWatchEvent,
         },
         common::request_info::RequestInfo,
     },
-    rpc::{AuthenticateError, AuthenticatedClient, request},
+    rpc::{AuthenticateError, AuthenticatedClient, AuthenticatedSession, request},
 };
 use arc_swap::ArcSwap;
 
-use crate::peering::reconnect::ReconnectCoordinator;
+use crate::peering::reconnect::{ReconnectCoordinator, ReconnectError};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReconnectOnceError {
+    #[error("Failed to fetch join ticket: {0}")]
+    Ticket(#[from] app_peer_comms::ticket::FetchJoinTicketError),
+    #[error("Failed to re-authenticate: {0}")]
+    Auth(#[from] AuthenticateError),
+}
+
+/// Identifies the work request to fail, with the user-visible reason.
+pub struct WorkRequestFailParams {
+    pub request_id: Arc<str>,
+    pub reason: Arc<str>,
+}
+
+/// Identifies an in-flight delivery attempt leased from central.
+pub struct DeliveryAttemptRef {
+    pub request_id: Arc<str>,
+    pub delivery_attempt_id: Arc<str>,
+}
+
+/// Identifies the delivery attempt to fail, with the reason.
+pub struct DeliveryFailureRef {
+    pub request_id: Arc<str>,
+    pub delivery_attempt_id: Arc<str>,
+    pub reason: Arc<str>,
+}
 
 pub struct RpcClient {
     inner: ArcSwap<AuthenticatedClient>,
     api_key: Arc<str>,
     capabilities: request::Capabilities,
     peering: Arc<PeeringEndpoint>,
-    pub(in crate::peering) api: PeerCommsBotTicketFromApiConfig,
-    pub(in crate::peering) coordinator: ReconnectCoordinator,
+    api: PeerCommsBotTicketFromApiConfig,
+    coordinator: ReconnectCoordinator,
 }
 
 impl RpcClient {
@@ -39,7 +68,7 @@ impl RpcClient {
         api: PeerCommsBotTicketFromApiConfig,
         central_addr: IrohEndpointAddr,
         capabilities: request::Capabilities,
-    ) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Arc<Self>, AuthenticateError> {
         let api_key = api.key.clone();
         let client = Arc::new(
             Self::connect_and_auth(&peering, &api_key, central_addr, &capabilities).await?,
@@ -62,10 +91,7 @@ impl RpcClient {
     /// `central_addr` is re-resolved by the caller (`Self::reconnect`), since
     /// central's `NodeId` is NOT assumed stable (the key may be unpinned, or another
     /// node may take over).
-    pub async fn reauth(
-        &self,
-        central_addr: IrohEndpointAddr,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn reauth(&self, central_addr: IrohEndpointAddr) -> Result<(), AuthenticateError> {
         let client = Arc::new(
             Self::connect_and_auth(
                 &self.peering,
@@ -84,19 +110,19 @@ impl RpcClient {
         api_key: &Arc<str>,
         central_addr: IrohEndpointAddr,
         capabilities: &request::Capabilities,
-    ) -> Result<AuthenticatedClient, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<AuthenticatedClient, AuthenticateError> {
         let client = match AuthenticatedClient::connect(
             peering,
             central_addr,
             request::Auth {
                 api_key: api_key.clone(),
                 capabilities: capabilities.clone(),
-                version: crate::config::Config::app_version().to_string(),
+                version: crate::build_info::VERSION.to_string(),
             },
         )
         .await
         {
-            Ok((client, info)) => {
+            Ok(AuthenticatedSession { client, info }) => {
                 tracing::info!(?info, "irpc session established");
                 client
             }
@@ -107,11 +133,26 @@ impl RpcClient {
                 );
                 std::process::exit(1);
             }
-            Err(AuthenticateError::Transport(e)) => return Err(e.into()),
-            Err(AuthenticateError::Connect(e)) => return Err(e.into()),
+            Err(e @ (AuthenticateError::Transport(_) | AuthenticateError::Connect(_))) => {
+                return Err(e);
+            }
         };
 
         Ok(client)
+    }
+
+    pub async fn reconnect(&self) -> Result<(), ReconnectError> {
+        self.coordinator
+            .reconnect(|| self.try_reconnect_once())
+            .await
+    }
+
+    async fn try_reconnect_once(&self) -> Result<(), ReconnectOnceError> {
+        tracing::info!("Re-bootstrapping: re-fetching join-ticket from central API");
+        let ticket = crate::peering::fetch_ticket_from_api(self.api.clone()).await?;
+        self.reauth(ticket.main).await?;
+        tracing::info!("Re-authenticated irpc session against central");
+        Ok(())
     }
 
     #[must_use]
@@ -170,7 +211,7 @@ impl RpcClient {
             .await
     }
 
-    pub async fn get_account_refresh_item(
+    pub async fn account_refresh_item(
         &self,
         platform: Platform,
     ) -> Result<GetAccountRefreshItemResult, irpc::Error> {
@@ -202,11 +243,13 @@ impl RpcClient {
 
     pub async fn work_request_fail(
         &self,
-        request_id: Arc<str>,
-        reason: Arc<str>,
+        params: WorkRequestFailParams,
     ) -> Result<FailResult, irpc::Error> {
         self.client()
-            .rpc(request::WorkRequestFail { request_id, reason })
+            .rpc(request::WorkRequestFail {
+                request_id: params.request_id,
+                reason: params.reason,
+            })
             .await
     }
 
@@ -219,7 +262,6 @@ impl RpcClient {
     /// Legacy complete RPC. Retained alongside the `WorkRequestComplete`
     /// protocol variant until the snapshot protocol is explicitly removed.
     /// New delivery paths use `work_request_finish_delivery` instead.
-    #[allow(dead_code)]
     pub async fn work_request_complete(
         &self,
         request_id: Arc<str>,
@@ -260,41 +302,37 @@ impl RpcClient {
 
     pub async fn work_request_finish_delivery(
         &self,
-        request_id: Arc<str>,
-        delivery_attempt_id: Arc<str>,
+        params: DeliveryAttemptRef,
     ) -> Result<WorkRequestFinishDeliveryResult, irpc::Error> {
         self.client()
             .rpc(request::WorkRequestFinishDelivery {
-                request_id,
-                delivery_attempt_id,
+                request_id: params.request_id,
+                delivery_attempt_id: params.delivery_attempt_id,
             })
             .await
     }
 
     pub async fn work_request_release_delivery(
         &self,
-        request_id: Arc<str>,
-        delivery_attempt_id: Arc<str>,
+        params: DeliveryAttemptRef,
     ) -> Result<WorkRequestReleaseDeliveryResult, irpc::Error> {
         self.client()
             .rpc(request::WorkRequestReleaseDelivery {
-                request_id,
-                delivery_attempt_id,
+                request_id: params.request_id,
+                delivery_attempt_id: params.delivery_attempt_id,
             })
             .await
     }
 
     pub async fn work_request_fail_delivery(
         &self,
-        request_id: Arc<str>,
-        delivery_attempt_id: Arc<str>,
-        reason: Arc<str>,
+        params: DeliveryFailureRef,
     ) -> Result<WorkRequestFailDeliveryResult, irpc::Error> {
         self.client()
             .rpc(request::WorkRequestFailDelivery {
-                request_id,
-                delivery_attempt_id,
-                reason,
+                request_id: params.request_id,
+                delivery_attempt_id: params.delivery_attempt_id,
+                reason: params.reason,
             })
             .await
     }
@@ -311,7 +349,6 @@ impl RpcClient {
     /// `WorkRequestGetMineInProgress` protocol variant until the snapshot
     /// protocol is explicitly removed. New code uses per-request
     /// `work_request_wait` instead.
-    #[allow(dead_code)]
     pub async fn work_request_watch_mine_in_progress(
         &self,
     ) -> Result<irpc::channel::mpsc::Receiver<WorkRequestSnapshot>, irpc::Error> {
@@ -324,11 +361,11 @@ impl RpcClient {
         self.client().rpc(request::Heartbeat).await
     }
 
-    pub async fn get_log_settings(&self) -> Result<request::LogSettingsResult, irpc::Error> {
+    pub async fn log_settings(&self) -> Result<request::LogSettingsResult, irpc::Error> {
         self.client().rpc(request::GetLogSettings).await
     }
 
-    pub async fn get_capabilities(
+    pub async fn capabilities(
         &self,
     ) -> Result<app_peer_comms::rpc::request::CapabilitiesSummary, irpc::Error> {
         self.client().rpc(request::GetCapabilities).await

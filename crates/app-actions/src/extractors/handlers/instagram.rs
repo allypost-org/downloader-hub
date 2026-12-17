@@ -8,8 +8,11 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, trace};
 use url::Url;
 
-use super::{ExtractInfoRequest, Extractor};
-use crate::{ActionCtx, extractors::ExtractedInfo};
+use super::{ExtractInfoRequest, Extractor, ExtractorError};
+use crate::{
+    ActionCtx,
+    extractors::{ExtractedInfo, InstagramError},
+};
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Instagram;
@@ -29,7 +32,7 @@ impl Extractor for Instagram {
         &self,
         ctx: &ActionCtx,
         request: &ExtractInfoRequest,
-    ) -> Result<ExtractedInfo, String> {
+    ) -> Result<ExtractedInfo, ExtractorError> {
         let cookie = request
             .headers
             .get(header::COOKIE)
@@ -50,11 +53,7 @@ impl Extractor for Instagram {
             }
         }
 
-        Err(
-            "Failed to get media urls from post after 3 attempts. Post is probably age restricted \
-             or we hit a rate limit."
-                .to_string(),
-        )
+        Err(InstagramError::RetriesExhausted.into())
     }
 }
 
@@ -73,9 +72,9 @@ async fn get_media_urls(
     ctx: &ActionCtx,
     url: &str,
     cookie: Option<&str>,
-) -> Result<Option<Vec<Url>>, String> {
+) -> Result<Option<Vec<Url>>, InstagramError> {
     if let Some(cookie) = cookie {
-        match get_media_urls_authed(ctx, url, cookie).await {
+        match get_media_urls_authed(ctx, url, AuthCookie(cookie)).await {
             Ok(Some(urls)) => return Ok(Some(urls)),
             Ok(None) => debug!("Authed fetch returned no media; falling back to anonymous"),
             Err(e) => debug!(?e, "Authed extraction failed; falling back to anonymous"),
@@ -84,63 +83,56 @@ async fn get_media_urls(
     get_media_urls_anonymous(ctx, url).await
 }
 
+#[derive(Clone, Copy)]
+struct AuthCookie<'a>(&'a str);
+
 #[tracing::instrument(skip_all, fields(url = %url))]
 async fn get_media_urls_authed(
     ctx: &ActionCtx,
     url: &str,
-    cookie: &str,
-) -> Result<Option<Vec<Url>>, String> {
+    cookie: AuthCookie<'_>,
+) -> Result<Option<Vec<Url>>, InstagramError> {
     trace!("Fetching instagram media URLs from post (authed)");
 
-    let client = Client::sneaky().map_err(|e| format!("Failed to create client: {e:?}"))?;
+    let client = Client::sneaky().map_err(InstagramError::CreateClient)?;
 
     let resp = client
         .get(url)
         .header(header::USER_AGENT, ctx.request.user_agent.as_str())
-        .header(header::COOKIE, cookie)
+        .header(header::COOKIE, cookie.0)
         .send()
         .await
-        .map_err(|e| format!("Failed to send request: {e:?}"))?;
+        .map_err(InstagramError::Send)?;
 
     if !resp.status().is_success() {
-        return Err(format!("Failed to get response: {:?}", resp.status()));
+        return Err(InstagramError::Status(resp.status()));
     }
 
-    let resp_html = resp
-        .text()
-        .await
-        .map_err(|e| format!("Failed to get response text: {e:?}"))?;
+    let resp_html = resp.text().await.map_err(InstagramError::Body)?;
 
     let info = tokio::task::spawn_blocking(move || extract_info_from_html_authed(&resp_html))
         .await
-        .map_err(|e| format!("Instagram authed extraction crashed: {e:?}"))?;
+        .map_err(InstagramError::AuthedExtractTask)?;
 
     Ok(info)
 }
 
-fn shortcode_from_html(html: &Html) -> Result<String, String> {
+fn shortcode_from_html(html: &Html) -> Result<String, InstagramError> {
     static CANONICAL: LazyLock<Selector> =
         LazyLock::new(|| Selector::parse("link[rel=\"canonical\"]").expect("invalid selector"));
 
     let link = html
         .select(&CANONICAL)
         .next()
-        .ok_or_else(|| "Could not find canonical URL in the page".to_string())?
+        .ok_or(InstagramError::NoCanonicalUrl)?
         .attr("href")
-        .ok_or_else(|| {
-            "Canonical URL element doesn't have required attribute (`html`)".to_string()
-        })?;
+        .ok_or(InstagramError::CanonicalUrlNoHref)?;
 
     let shortcode = URL_MATCH
         .captures(link)
-        .ok_or_else(|| {
-            format!(
-                "Could not match canonical URL `{:?}` to a known Instagram URL",
-                link,
-            )
-        })?
+        .ok_or_else(|| InstagramError::UnknownCanonicalUrl(link.to_string()))?
         .name("post_id")
-        .ok_or_else(|| "`post_id` variable missing from regex!!!".to_string())?
+        .ok_or(InstagramError::NoPostIdCapture)?
         .as_str()
         .to_string();
 
@@ -148,52 +140,44 @@ fn shortcode_from_html(html: &Html) -> Result<String, String> {
 }
 
 #[tracing::instrument(skip_all, fields(url = %url))]
-async fn get_media_urls_anonymous(ctx: &ActionCtx, url: &str) -> Result<Option<Vec<Url>>, String> {
+async fn get_media_urls_anonymous(
+    ctx: &ActionCtx,
+    url: &str,
+) -> Result<Option<Vec<Url>>, InstagramError> {
     trace!("Fetching instagram media URLs from post");
 
-    let client = Client::sneaky().map_err(|e| format!("Failed to create client: {e:?}"))?;
+    let client = Client::sneaky().map_err(InstagramError::CreateClient)?;
 
     let resp = client
         .get(url)
         .header(header::USER_AGENT, ctx.request.user_agent.as_str())
         .send()
         .await
-        .map_err(|e| format!("Failed to send request: {e:?}"))?;
+        .map_err(InstagramError::Send)?;
 
     trace!(?resp, "Got response from post");
 
     if resp.status() == StatusCode::FORBIDDEN {
-        return Err(
-            "Instagram returned 403. This usually means that the request is being rate limited. \
-             Try again later."
-                .to_string(),
-        );
+        return Err(InstagramError::RateLimited);
     }
 
     if resp.status().is_redirection() {
-        return Err(format!(
-            "Instagram returned redirect ({:?}). This usually means that the post is not \
-             available (private, deleted, etc.).",
-            resp.status()
-        ));
+        return Err(InstagramError::Redirect(resp.status()));
     }
 
     if !resp.status().is_success() {
-        return Err(format!("Failed to get response: {:?}", resp.status()));
+        return Err(InstagramError::Status(resp.status()));
     }
 
     debug!("Got successful response from post, extracting info");
 
-    let resp_html = resp
-        .text()
-        .await
-        .map_err(|e| format!("Failed to get response text: {e:?}"))?;
+    let resp_html = resp.text().await.map_err(InstagramError::Body)?;
 
     trace!(len = resp_html.len(), "Got response text from post");
 
     let info = tokio::task::spawn_blocking(move || extract_info_from_html(&resp_html))
         .await
-        .map_err(|e| format!("Instagram extraction crashed: {e:?}"))?;
+        .map_err(InstagramError::ExtractTask)?;
 
     trace!(?info, "Extracted info from post");
 
@@ -201,7 +185,7 @@ async fn get_media_urls_anonymous(ctx: &ActionCtx, url: &str) -> Result<Option<V
         return Ok(None);
     };
 
-    let urls = info.get_media_urls();
+    let urls = info.media_urls();
 
     debug!(?urls, "Found media urls in post");
 
@@ -214,32 +198,49 @@ struct InstagramStreamCacheWithShortcode {
     shortcode: Option<String>,
 }
 impl InstagramStreamCacheWithShortcode {
-    pub fn get_media_urls(&self) -> Vec<Url> {
-        self.info.get_media_urls(self.shortcode.as_deref())
+    pub fn media_urls(&self) -> Vec<Url> {
+        self.info.media_urls(self.shortcode.as_deref())
     }
 }
 
 #[derive(Debug, Deserialize)]
-#[allow(clippy::enum_variant_names)]
 enum InstagramStreamCache {
     #[serde(rename = "xig_polaris_media")]
-    Media {
-        #[serde(rename = "if_not_gated_logged_out")]
-        resource: InstagramMedia,
-    },
+    Media(MediaCacheEntry),
     #[serde(rename = "xdt_api__v1__clips__clips_on_logged_out_connection_v2")]
-    Clip { edges: Vec<ClipEdge> },
+    Clip(ClipEntries),
     #[serde(rename = "xig_logged_out_reels_feed")]
-    LoggedOutReels { edges: Vec<LoggedOutReelEdge> },
+    LoggedOutReels(LoggedOutReelEntries),
 }
+
+#[derive(Debug, Deserialize)]
+struct MediaCacheEntry {
+    #[serde(rename = "if_not_gated_logged_out")]
+    resource: InstagramMedia,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClipEntries {
+    edges: Vec<ClipEdge>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LoggedOutReelEntries {
+    edges: Vec<LoggedOutReelEdge>,
+}
+
 impl InstagramStreamCache {
-    fn get_media_urls(&self, shortcode: Option<&str>) -> Vec<Url> {
+    fn media_urls(&self, shortcode: Option<&str>) -> Vec<Url> {
         match self {
-            Self::Media { resource } => resource.get_media_urls(),
-            Self::Clip { edges } => edges.iter().flat_map(|x| x.node.get_media_urls()).collect(),
-            Self::LoggedOutReels { edges } => {
+            Self::Media(entry) => entry.resource.media_urls(),
+            Self::Clip(edges) => edges
+                .edges
+                .iter()
+                .flat_map(|x| x.node.media_urls())
+                .collect(),
+            Self::LoggedOutReels(edges) => {
                 let edge = {
-                    let mut iter = edges.iter();
+                    let mut iter = edges.edges.iter();
                     if let Some(shortcode) = shortcode {
                         iter.find(|edge| {
                             edge.node.get("code").and_then(serde_json::Value::as_str)
@@ -253,7 +254,7 @@ impl InstagramStreamCache {
                 edge.and_then(|edge| {
                     serde_json::from_value::<InstagramMedia>(edge.node.clone()).ok()
                 })
-                .map_or_else(Vec::new, |media| media.get_media_urls())
+                .map_or_else(Vec::new, |media| media.media_urls())
             }
         }
     }
@@ -271,32 +272,46 @@ struct LoggedOutReelEdge {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "__typename")]
-#[allow(clippy::enum_variant_names)]
+#[expect(clippy::enum_variant_names)]
 enum InstagramMedia {
-    XIGPolarisCarouselMedia {
-        carousel_media: Vec<Self>,
-    },
+    XIGPolarisCarouselMedia(CarouselMedia),
     #[serde(alias = "XDTMediaDict")]
     XIGPolarisVideoMedia(InstagramOrderedSimpleUrlList),
-    XIGPolarisImageMedia {
-        #[serde(alias = "image_versions2")]
-        list: InstagramOrderedSimpleUrlList,
-    },
-    XDTClipsItemDict {
-        media: Box<Self>,
-    },
+    XIGPolarisImageMedia(ImageVersions),
+    XDTClipsItemDict(ClipsItemMedia),
 }
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CarouselMedia {
+    carousel_media: Vec<InstagramMedia>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ImageVersions {
+    #[serde(alias = "image_versions2")]
+    list: InstagramOrderedSimpleUrlList,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ClipsItemMedia {
+    media: Box<InstagramMedia>,
+}
+
 impl InstagramMedia {
-    fn get_media_urls(&self) -> Vec<Url> {
+    fn media_urls(&self) -> Vec<Url> {
         match self {
-            Self::XIGPolarisCarouselMedia { carousel_media } => carousel_media
+            Self::XIGPolarisCarouselMedia(media) => media
+                .carousel_media
                 .iter()
-                .flat_map(Self::get_media_urls)
+                .flat_map(Self::media_urls)
                 .collect(),
-            Self::XIGPolarisImageMedia { list } | Self::XIGPolarisVideoMedia(list) => {
-                list.get_media_url().map_or_else(Vec::new, |x| vec![x])
+            Self::XIGPolarisImageMedia(versions) => {
+                versions.list.media_url().map_or_else(Vec::new, |x| vec![x])
             }
-            Self::XDTClipsItemDict { media } => media.get_media_urls(),
+            Self::XIGPolarisVideoMedia(versions) => {
+                versions.media_url().map_or_else(Vec::new, |x| vec![x])
+            }
+            Self::XDTClipsItemDict(item) => item.media.media_urls(),
         }
     }
 }
@@ -307,7 +322,7 @@ struct InstagramOrderedSimpleUrlList {
     urls: Vec<InstagramSimpleUrl>,
 }
 impl InstagramOrderedSimpleUrlList {
-    fn get_media_url(&self) -> Option<Url> {
+    fn media_url(&self) -> Option<Url> {
         self.urls.first().map(|x| x.url.clone())
     }
 }
@@ -372,7 +387,10 @@ fn find_stream_cache(val: serde_json::Value) -> Option<serde_json::Value> {
                 }
             }
         }
-        _ => {}
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => {}
     }
 
     None
@@ -418,7 +436,10 @@ fn find_media_for_code(val: &serde_json::Value, code: &str) -> Option<Vec<Url>> 
                 }
             }
         }
-        _ => {}
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => {}
     }
     None
 }

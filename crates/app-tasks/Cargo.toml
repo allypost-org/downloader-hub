@@ -6,9 +6,9 @@ description.workspace = true
 license.workspace = true
 
 [dependencies]
-anyhow.workspace = true
 app-config.workspace = true
 jiff.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 

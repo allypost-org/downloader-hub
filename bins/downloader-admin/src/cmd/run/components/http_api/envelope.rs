@@ -2,9 +2,15 @@ use axum::{Json, http::StatusCode, response::IntoResponse};
 use serde::Serialize;
 
 #[derive(Debug)]
+pub struct V1Error {
+    pub status_code: StatusCode,
+    pub error: String,
+}
+
+#[derive(Debug)]
 pub enum V1Response<T> {
     Ok(T),
-    Err(StatusCode, String),
+    Err(V1Error),
 }
 
 impl<T> V1Response<T> {
@@ -16,7 +22,10 @@ impl<T> V1Response<T> {
     where
         TErr: Into<String>,
     {
-        Self::Err(status_code, error.into())
+        Self::Err(V1Error {
+            status_code,
+            error: error.into(),
+        })
     }
 }
 
@@ -28,7 +37,7 @@ impl<T: Serialize> IntoResponse for V1Response<T> {
                 "data": data,
             }))
             .into_response(),
-            Self::Err(status_code, error) => (
+            Self::Err(V1Error { status_code, error }) => (
                 status_code,
                 Json(serde_json::json!({
                     "status": "error",

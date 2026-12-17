@@ -1,0 +1,25 @@
+% Convex documents are camelCase, Rust fields are snake_case: a serde type in
+% `app-database` with a multi-word field names its wire format explicitly.
+%
+% Put `#[serde(rename_all = "camelCase")]` on the struct, or on the variant for
+% struct-like variants (an enum's `rename_all` renames only the variants), or
+% `#[serde(rename = "...")]` on the field. The attribute's arguments aren't in
+% the facts, so any `#[serde(...)]` on the type or field satisfies this rule.
+serde_derive("Serialize").
+serde_derive("Deserialize").
+serde_derive("serde::Serialize").
+serde_derive("serde::Deserialize").
+
+serde_type(S) :- rust:derive(S, D), serde_derive(D).
+serde_type(V) :- symbol(V, "variant", _), parent(V, E), serde_type(E).
+
+unnamed_multiword_field(S, File, Line) :-
+    rust:field(S, I, Name, _),
+    contains(Name, "_"),
+    matchesRegex(S, "^app_database::"),
+    serde_type(S),
+    !rust:attribute(S, "serde"),
+    !rust:field_attribute(S, I, "serde"),
+    defined_at(S, File, Line).
+
+unnamed_multiword_field(_, File, Line)

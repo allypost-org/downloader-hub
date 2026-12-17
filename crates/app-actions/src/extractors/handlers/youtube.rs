@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::{ExtractInfoRequest, ExtractedInfo, Extractor};
+use super::{ExtractInfoRequest, ExtractedInfo, Extractor, ExtractorError};
 use crate::{ActionCtx, downloaders::handlers::yt_dlp::YtDlp};
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -27,8 +27,8 @@ impl Extractor for Youtube {
         &self,
         _ctx: &ActionCtx,
         request: &ExtractInfoRequest,
-    ) -> Result<ExtractedInfo, String> {
-        Ok(ExtractedInfo::from_url(request, request.url.as_str())
+    ) -> Result<ExtractedInfo, ExtractorError> {
+        Ok(ExtractedInfo::from_url(request, request.url.clone())
             .with_preferred_downloader(Some(YtDlp)))
     }
 }

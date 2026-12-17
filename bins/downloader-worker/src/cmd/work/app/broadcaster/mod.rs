@@ -5,7 +5,9 @@ use arc_swap::ArcSwapOption;
 use tokio::spawn;
 use tracing::{debug, error, warn};
 
-use crate::cmd::work::rpc::{RefuseReason, RpcClient};
+use crate::cmd::work::rpc::{
+    RefuseReason, RpcClient, WorkRequestFailure, WorkRequestStatusMessage,
+};
 
 const RETRY_DELAYS: &[Duration] = &[
     Duration::from_millis(200),
@@ -63,7 +65,7 @@ impl Broadcaster {
     }
 
     pub fn send_work_request_update_status_message(&self, request_id: Arc<str>, message: &str) {
-        let message: Arc<str> = Arc::from(message);
+        let message = Arc::<str>::from(message);
         let rpc = self.rpc.clone();
         spawn(deliver("work_request_update_status", move || {
             let id = request_id.clone();
@@ -75,7 +77,10 @@ impl Broadcaster {
                     return Ok(());
                 };
                 client
-                    .work_request_update_status_message(id, msg)
+                    .work_request_update_status_message(WorkRequestStatusMessage {
+                        request_id: id,
+                        message: msg,
+                    })
                     .await
                     .map(drop)
             }
@@ -122,7 +127,7 @@ impl Broadcaster {
     }
 
     pub fn send_work_request_fail(&self, request_id: Arc<str>, reason: &str) {
-        let reason: Arc<str> = Arc::from(reason);
+        let reason = Arc::<str>::from(reason);
         let rpc = self.rpc.clone();
         spawn(deliver("work_request_fail", move || {
             let id = request_id.clone();
@@ -133,7 +138,13 @@ impl Broadcaster {
                     error!("work_request_fail dropped: RPC client not connected");
                     return Ok(());
                 };
-                client.work_request_fail(id, r).await.map(drop)
+                client
+                    .work_request_fail(WorkRequestFailure {
+                        request_id: id,
+                        reason: r,
+                    })
+                    .await
+                    .map(drop)
             }
         }));
     }

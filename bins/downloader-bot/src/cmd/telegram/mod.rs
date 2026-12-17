@@ -5,7 +5,13 @@ use app_database::entity::accounts::Platform;
 use tracing::{error, info, instrument, warn};
 
 use super::CmdResult;
-use crate::{cmd::telegram::config::TelegramConfig, peering::rpc::RpcClient};
+use crate::{
+    cmd::telegram::{
+        bot::{handlers::delivery::start_request_task, helpers::status_message::StatusMessage},
+        config::TelegramConfig,
+    },
+    peering::rpc::RpcClient,
+};
 
 mod bot;
 pub mod common;
@@ -28,9 +34,7 @@ pub async fn run(
             // One-shot startup scan: recover in-progress/delivering requests as
             // supervised per-request watchers. Per-request watches own their own
             // lifecycles now; there is no persistent snapshot loop.
-            if let Err(e) = startup_scan(&rpc, &tg).await {
-                warn!(?e, "Startup scan exited with error; giving up");
-            }
+            startup_scan(&rpc, &tg).await;
         }
     });
 
@@ -48,9 +52,7 @@ pub async fn run(
         }
     });
 
-    bot::TelegramBot::run(tg, rpc)
-        .await
-        .map_err(anyhow::Error::into_boxed_dyn_error)
+    Ok(bot::TelegramBot::run(tg, rpc).await?)
 }
 
 /// Startup scan: fetch this bot's in-progress/delivering requests once and
@@ -58,10 +60,7 @@ pub async fn run(
 /// the reconnect coordinator until it succeeds or the platform is shutting
 /// down; a central/database failure is never treated as an empty successful
 /// scan.
-async fn startup_scan(
-    rpc: &Arc<RpcClient>,
-    tg: &Arc<bot::TelegramBot>,
-) -> Result<(), anyhow::Error> {
+async fn startup_scan(rpc: &Arc<RpcClient>, tg: &Arc<bot::TelegramBot>) {
     loop {
         match rpc.work_request_list_mine_in_progress().await {
             Ok(snapshot) => {
@@ -74,7 +73,7 @@ async fn startup_scan(
                     recover_request(rpc, tg, req).await;
                 }
                 info!(count = snapshot.requests.len(), "startup scan complete");
-                return Ok(());
+                return;
             }
             Err(e) => {
                 error!(?e, "startup scan failed; reconnecting");
@@ -92,10 +91,6 @@ async fn recover_request(
     tg: &Arc<bot::TelegramBot>,
     req: &app_peer_comms::message::v1::central::work_request::WorkRequest,
 ) {
-    use crate::cmd::telegram::bot::{
-        handlers::delivery::start_request_task, helpers::status_message::StatusMessage,
-    };
-
     let request_id = req.request_id();
     let is_recovery = req.status().is_delivering();
     let status_message = match StatusMessage::from_metadata(req.metadata()) {

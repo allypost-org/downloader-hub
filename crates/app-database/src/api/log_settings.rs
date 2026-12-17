@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{Database, DatabaseError, DatabaseRequest, error::ResponseError};
+use crate::{Database, DatabaseError, DatabaseRequest, api::functions, error::ResponseError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,16 +62,24 @@ pub fn resolve_log_settings(
     }
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LogTargets {
+    pub console: Option<String>,
+    pub file: Option<String>,
+}
+
 impl Database {
     pub async fn log_settings_list(&self) -> Result<Vec<LogSettings>, DatabaseError> {
-        DatabaseRequest::named("logSettings:list").query(self).await
+        DatabaseRequest::new(functions::log_settings::LIST)
+            .query(self)
+            .await
     }
 
     pub async fn log_settings_watch(
         &self,
     ) -> Result<impl futures::Stream<Item = Result<Vec<LogSettings>, ResponseError>>, DatabaseError>
     {
-        DatabaseRequest::named("logSettings:list")
+        DatabaseRequest::new(functions::log_settings::LIST)
             .watch_query(self)
             .await
     }
@@ -79,11 +87,11 @@ impl Database {
     pub async fn log_settings_set(
         &self,
         scope: LogSettingsScope,
-        console: Option<String>,
-        file: Option<String>,
+        targets: LogTargets,
     ) -> Result<(), DatabaseError> {
+        let LogTargets { console, file } = targets;
         let mut request =
-            DatabaseRequest::named("logSettings:set").with_arg("scope", scope.as_str());
+            DatabaseRequest::new(functions::log_settings::SET).with_arg("scope", scope.as_str());
         if let Some(console) = console {
             request = request.with_arg("console", console);
         }

@@ -48,11 +48,13 @@ impl DiscordBot {
     }
 
     pub const fn destination_max_filesize(premium_tier: Option<PremiumTier>) -> Size {
-        match premium_tier {
-            Some(PremiumTier::Tier2) => TIER_2_MAX_FILESIZE,
-            Some(PremiumTier::Tier3) => TIER_3_MAX_FILESIZE,
-            _ => DEFAULT_MAX_FILESIZE,
+        if matches!(premium_tier, Some(PremiumTier::Tier2)) {
+            return TIER_2_MAX_FILESIZE;
         }
+        if matches!(premium_tier, Some(PremiumTier::Tier3)) {
+            return TIER_3_MAX_FILESIZE;
+        }
+        DEFAULT_MAX_FILESIZE
     }
 
     #[must_use]

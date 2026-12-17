@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, trace};
 use url::Url;
 
-use super::{ExtractInfoRequest, ExtractedInfo, Extractor};
-use crate::{ActionCtx, downloaders::handlers::generic::Generic};
+use super::{ExtractInfoRequest, ExtractedInfo, Extractor, ExtractorError};
+use crate::{ActionCtx, downloaders::handlers::generic::Generic, extractors::TiktokError};
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Tiktok;
@@ -27,10 +27,8 @@ impl Extractor for Tiktok {
         &self,
         ctx: &ActionCtx,
         request: &ExtractInfoRequest,
-    ) -> Result<ExtractedInfo, String> {
-        let media_urls = get_media_download_urls(ctx, request)
-            .await
-            .map_err(|e| format!("Failed to get media download urls for tiktok post: {:?}", e))?;
+    ) -> Result<ExtractedInfo, ExtractorError> {
+        let media_urls = get_media_download_urls(ctx, request).await?;
 
         Ok(ExtractedInfo::from_urls(request, media_urls).with_preferred_downloader(Some(Generic)))
     }
@@ -57,7 +55,7 @@ static ITEM_ID_MATCH: LazyLock<Regex> =
 async fn get_media_download_urls(
     ctx: &ActionCtx,
     req: &ExtractInfoRequest,
-) -> Result<Vec<UrlWithMeta>, String> {
+) -> Result<Vec<UrlWithMeta>, TiktokError> {
     debug!("Getting media download urls for tiktok post");
 
     let page = fetch_page(ctx, req).await?;
@@ -76,12 +74,12 @@ async fn get_media_download_urls(
     media_urls_from_post_data(ctx, &fallback_page)
 }
 
-async fn fetch_page(ctx: &ActionCtx, req: &ExtractInfoRequest) -> Result<TiktokPage, String> {
+async fn fetch_page(ctx: &ActionCtx, req: &ExtractInfoRequest) -> Result<TiktokPage, TiktokError> {
     let resp = req
         .as_request_builder(ctx)?
         .send()
         .await
-        .map_err(|e| format!("Failed to send request to tiktok: {:?}", e))?;
+        .map_err(TiktokError::Send)?;
     parse_page_response(resp).await
 }
 
@@ -90,9 +88,9 @@ async fn fetch_page_at(
     url: &Url,
     req: &ExtractInfoRequest,
     cookies: &HashMap<String, String>,
-) -> Result<TiktokPage, String> {
+) -> Result<TiktokPage, TiktokError> {
     let mut builder = Client::base()
-        .map_err(|e| format!("Failed to create client: {:?}", e))?
+        .map_err(TiktokError::CreateClient)?
         .get(url.as_str());
 
     if !req.headers.contains_key(http::header::USER_AGENT) {
@@ -107,36 +105,27 @@ async fn fetch_page_at(
         builder = builder.header(http::header::COOKIE, cookie_header(cookies));
     }
 
-    let resp = builder
-        .send()
-        .await
-        .map_err(|e| format!("Failed to send fallback request to tiktok: {:?}", e))?;
+    let resp = builder.send().await.map_err(TiktokError::SendFallback)?;
     parse_page_response(resp).await
 }
 
-async fn parse_page_response(resp: Response) -> Result<TiktokPage, String> {
+async fn parse_page_response(resp: Response) -> Result<TiktokPage, TiktokError> {
     trace!(?resp, "Got response from tiktok");
 
     if !resp.status().is_success() {
-        return Err(format!(
-            "Got non-success status code from TikTok: {:?}",
-            resp.status()
-        ));
+        return Err(TiktokError::Status(resp.status()));
     }
 
     let final_url = resp.url().clone();
     let cookies = collect_cookies(&resp);
     trace!(?cookies, "Got cookies from tiktok response");
 
-    let resp_body = resp
-        .text()
-        .await
-        .map_err(|e| format!("Failed to get response body: {:?}", e))?;
+    let resp_body = resp.text().await.map_err(TiktokError::Body)?;
     debug!("Got response body from tiktok");
 
     let post_data = tokio::task::spawn_blocking(move || parse_post_data_from_html(&resp_body))
         .await
-        .map_err(|e| format!("Failed to get post data from response body: {:?}", e))??;
+        .map_err(TiktokError::ParseTask)??;
 
     trace!("Got post data from response body");
 
@@ -163,45 +152,32 @@ fn cookie_header(cookies: &HashMap<String, String>) -> String {
         .join("; ")
 }
 
-fn parse_post_data_from_html(resp_body: &str) -> Result<serde_json::Value, String> {
-    let dom = tl::parse(resp_body, tl::ParserOptions::default())
-        .map_err(|e| format!("Failed to parse response body: {:?}", e))?;
+fn parse_post_data_from_html(resp_body: &str) -> Result<serde_json::Value, TiktokError> {
+    let dom = tl::parse(resp_body, tl::ParserOptions::default()).map_err(TiktokError::ParseHtml)?;
     trace!("Parsed response body as HTML");
     let parser = dom.parser();
     let data_el = dom
         .get_element_by_id("__UNIVERSAL_DATA_FOR_REHYDRATION__")
-        .ok_or_else(|| {
-            "Failed to find element with id __UNIVERSAL_DATA_FOR_REHYDRATION__ in response body"
-                .to_string()
-        })?
+        .ok_or(TiktokError::DataElementMissing)?
         .get(parser)
-        .ok_or_else(|| {
-            "Failed to get element with id __UNIVERSAL_DATA_FOR_REHYDRATION__ in response body"
-                .to_string()
-        })?;
+        .ok_or(TiktokError::DataElementUnavailable)?;
 
     let data_el_text = data_el.inner_text(parser).to_string();
 
-    serde_json::from_str::<serde_json::Value>(&data_el_text).map_err(|e| {
-        format!(
-            "Failed to parse post data from element with id __UNIVERSAL_DATA_FOR_REHYDRATION__: \
-             {:?}",
-            e
-        )
-    })
+    serde_json::from_str::<serde_json::Value>(&data_el_text).map_err(TiktokError::ParsePostData)
 }
 
 fn media_urls_from_post_data(
     ctx: &ActionCtx,
     page: &TiktokPage,
-) -> Result<Vec<UrlWithMeta>, String> {
+) -> Result<Vec<UrlWithMeta>, TiktokError> {
     let video_data = page
         .post_data
         .get("__DEFAULT_SCOPE__")
         .and_then(|x| x.get("webapp.video-detail"))
         .and_then(|x| x.get("itemInfo"))
         .and_then(|x| x.get("itemStruct"))
-        .ok_or_else(|| "Failed to get video data from post data".to_string())?;
+        .ok_or(TiktokError::NoVideoData)?;
     trace!(?video_data, "Got video data from post data");
 
     if let Some(video_url) = video_data
@@ -211,12 +187,9 @@ fn media_urls_from_post_data(
         .filter(|url| !url.is_empty())
     {
         trace!(?video_url, "Got video url from video data");
-        return Ok(vec![download_info(
-            ctx,
-            video_url,
-            &page.final_url,
-            &page.cookies,
-        )]);
+        return download_info(ctx, video_url, &page.final_url, &page.cookies)
+            .map(|info| vec![info])
+            .ok_or_else(|| TiktokError::InvalidVideoUrl(video_url.to_string()));
     }
 
     let image_urls = video_data
@@ -234,29 +207,24 @@ fn media_urls_from_post_data(
                         .and_then(|x| x.first())
                         .and_then(|x| x.as_str())
                 })
-                .map(|url| download_info(ctx, url, &page.final_url, &page.cookies))
+                .filter_map(|url| download_info(ctx, url, &page.final_url, &page.cookies))
                 .collect::<Vec<_>>()
         });
 
     if image_urls.is_empty() {
-        return Err("Failed to get media urls from post data".to_string());
+        return Err(TiktokError::NoMediaUrls);
     }
 
     trace!(count = image_urls.len(), "Got image urls from post data");
     Ok(image_urls)
 }
 
-fn video_page_fallback_url(final_url: &Url) -> Result<Url, String> {
+fn video_page_fallback_url(final_url: &Url) -> Result<Url, TiktokError> {
     let item_id = ITEM_ID_MATCH
         .captures(final_url.path())
         .and_then(|caps| caps.name("item_id"))
         .map(|m| m.as_str())
-        .ok_or_else(|| {
-            format!(
-                "Failed to extract item id from tiktok url for fallback: {:?}",
-                final_url
-            )
-        })?;
+        .ok_or_else(|| TiktokError::NoItemId(final_url.to_string()))?;
 
     let mut fallback_url = final_url.clone();
     let path = final_url.path().replace("/photo/", "/video/");
@@ -278,8 +246,9 @@ fn download_info(
     media_url: &str,
     referer: &Url,
     cookies: &HashMap<String, String>,
-) -> UrlWithMeta {
+) -> Option<UrlWithMeta> {
     let mut download_info = UrlWithMeta::from_url_str(media_url)
+        .ok()?
         .with_header("User-Agent", &ctx.request.user_agent)
         .with_header("Referer", referer.as_str());
 
@@ -287,5 +256,5 @@ fn download_info(
         download_info = download_info.with_header("Cookie", format!("tt_chain_token={csrf_token}"));
     }
 
-    download_info
+    Some(download_info)
 }

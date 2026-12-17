@@ -100,9 +100,9 @@ function checkAuth(
 
 function customizationWrapper<
   CustomArgsValidator extends PropertyValidators,
-  CustomCtx extends Record<string, any>,
-  CustomMadeArgs extends Record<string, any>,
-  ExtraArgs extends Record<string, any> = object,
+  CustomCtx extends Record<string, unknown>,
+  CustomMadeArgs extends Record<string, unknown>,
+  ExtraArgs extends Record<string, unknown> = Record<string, never>,
 >(
   x: Customization<
     GenericMutationCtx<DataModel> | GenericQueryCtx<DataModel>,

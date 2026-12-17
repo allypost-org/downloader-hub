@@ -5,17 +5,17 @@ use serde::Deserialize;
 use tracing::{debug, trace};
 use url::Url;
 
-use super::{APHandler, HandleResult, node_info::NodeInfo};
+use super::{HandleResult, node_info::NodeInfo};
 use crate::{
     ActionCtx,
-    extractors::{ExtractedUrlInfo, handlers::twitter::Twitter},
+    extractors::{ActivityPubError, ExtractedUrlInfo, handlers::twitter::Twitter},
 };
 
 #[derive(Debug)]
-pub struct MastodonHandler;
+pub struct Mastodon;
 
 #[async_trait::async_trait]
-impl APHandler for MastodonHandler {
+impl super::APResolver for Mastodon {
     fn can_handle(&self, info: &NodeInfo, _url: &str) -> bool {
         matches!(info.software.name.to_lowercase().as_str(), "mastodon")
     }
@@ -26,8 +26,8 @@ impl APHandler for MastodonHandler {
         ctx: &ActionCtx,
         info: &NodeInfo,
         url: &str,
-    ) -> Result<HandleResult, String> {
-        let url = Url::parse(url).map_err(|e| e.to_string())?;
+    ) -> Result<HandleResult, ActivityPubError> {
+        let url = Url::parse(url).map_err(ActivityPubError::InvalidPostUrl)?;
 
         let toot_id = url
             .path_segments()
@@ -40,15 +40,15 @@ impl APHandler for MastodonHandler {
 
         let toot_url = &toot_info.url;
         if toot_url.host_str() != url.host_str() {
-            return Ok(HandleResult::Delegated {
+            return Ok(HandleResult::Delegated(super::Delegation {
                 url: toot_url.to_string(),
-            });
+            }));
         }
 
         let mut urls = toot_info
             .media_urls()
             .into_iter()
-            .map(|x| x.to_string().into())
+            .map(ExtractedUrlInfo::from)
             .collect::<Vec<ExtractedUrlInfo>>();
 
         urls.push(Twitter.screenshot_tweet_url_info(ctx, &url));
@@ -57,14 +57,15 @@ impl APHandler for MastodonHandler {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(derive_more::Debug, Deserialize)]
 struct TootInfo {
+    #[debug("{:?}", url.as_str())]
     url: Url,
     media_attachments: Vec<MediaAttachment>,
 }
 impl TootInfo {
     #[tracing::instrument(skip(url))]
-    async fn from_id(url: &Url, id: &str) -> Result<Self, String> {
+    async fn from_id(url: &Url, id: &str) -> Result<Self, ActivityPubError> {
         let api_url = {
             let mut url = url.clone();
 
@@ -79,10 +80,10 @@ impl TootInfo {
             .get(api_url.as_str())
             .send()
             .await
-            .map_err(|e| format!("Failed to get toot info: {:?}", e))?
+            .map_err(ActivityPubError::PostRequest)?
             .json()
             .await
-            .map_err(|e| format!("Failed to parse toot info: {:?}", e))
+            .map_err(ActivityPubError::PostParse)
     }
 
     fn media_urls(&self) -> Vec<Url> {
@@ -93,7 +94,8 @@ impl TootInfo {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(derive_more::Debug, Deserialize)]
 struct MediaAttachment {
+    #[debug("{:?}", url.as_str())]
     url: Url,
 }

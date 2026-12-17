@@ -1,0 +1,15 @@
+% Every public type of a library implements `Debug`.
+%
+% Mirror of the pack's `rust/public-types-are-debug` that also accepts
+% `#[derive(derive_more::Debug)]`, which `debug-url-as-str` relies on. The pack
+% rule only sees a plain `Debug` derive or a `Debug` impl, so it is turned off.
+typed(struct). typed(enum).
+debug_derive("Debug").
+debug_derive("std::fmt::Debug").
+debug_derive("core::fmt::Debug").
+debug_derive("derive_more::Debug").
+debug(T) :- rust:derive(T, D), debug_derive(D).
+debug(T) :- rust:trait_impl(_, T, "std::fmt::Debug").
+debug(T) :- rust:trait_impl(_, T, "core::fmt::Debug").
+symbol(T, Kind, _), typed(Kind), rust_public_api(T), !debug(T),
+defined_at(T, File, Line)

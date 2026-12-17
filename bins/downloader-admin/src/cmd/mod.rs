@@ -3,8 +3,13 @@ pub mod run;
 
 pub use _config::CmdConfig;
 
-pub type CmdErr = Box<dyn std::error::Error + Send + Sync>;
-pub type CmdResult = Result<(), CmdErr>;
+#[derive(Debug, thiserror::Error)]
+pub enum CmdError {
+    #[error(transparent)]
+    Database(#[from] app_database::DatabaseError),
+}
+
+pub type CmdResult = Result<(), CmdError>;
 
 pub fn run(cfg: CmdConfig) {
     cfg.run_top();

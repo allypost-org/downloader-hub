@@ -29,7 +29,7 @@ impl CentralClient {
         self.rpc.rpc(request::AdminListParkedWorkers).await
     }
 
-    pub async fn get_capabilities(&self) -> Result<request::CapabilitiesSummary, irpc::Error> {
+    pub async fn capabilities(&self) -> Result<request::CapabilitiesSummary, irpc::Error> {
         self.rpc.rpc(request::GetCapabilities).await
     }
 

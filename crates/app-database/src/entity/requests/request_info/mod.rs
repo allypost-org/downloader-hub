@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::Error};
 
 use super::file_reference::FileReference;
 use crate::entity::accounts::{AccountPlaceRef, AccountUserRef};
@@ -29,7 +29,7 @@ pub struct RefreshAccountInfoPayload {
     pub places: Vec<AccountPlaceRef>,
 }
 
-#[derive(derive_more::Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RequestInfo {
     DownloadAndFix(FileReference),
@@ -58,8 +58,6 @@ impl RequestInfo {
     where
         D: serde::Deserializer<'de>,
     {
-        use serde::de::Error;
-
         let str = String::deserialize(deserializer)?;
 
         serde_json::from_str(&str).map_err(|e| D::Error::custom(e.to_string()))

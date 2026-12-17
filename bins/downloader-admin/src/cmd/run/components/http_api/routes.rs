@@ -4,16 +4,20 @@ use app_database::{
     Database,
     api::{
         accounts::{AccountPlaceInfo, AccountUserInfo, OptionalField},
-        authed::{AuthedFullInfo, AuthedRemoveResult, AuthedRevokeResult, AuthedRotateTokenResult},
-        log_settings::{LogSettings, LogSettingsScope},
-        requests::{
-            CancelResult, RemoveResult, RequestStatusType, RequestsByStatusPage, RetryResult,
+        authed::{
+            AuthedFullInfo, AuthedInfoResponse, AuthedRemoveResult, AuthedRevokeResult,
+            AuthedRotateTokenResult, Readonly, RotatedToken,
         },
-        secrets::SecretEntry,
+        log_settings::{LogSettings, LogSettingsScope, LogTargets},
+        requests::{
+            CancelResult, RemoveResult, RequestStatusType, RequestsAddOptions,
+            RequestsByStatusPage, RetryResult,
+        },
+        secrets::{SecretEntry, SecretName, SecretValue},
     },
     entity::{
         accounts::{AccountPlaceRef, AccountUserRef, Platform},
-        authed::AuthedForRole,
+        authed::{AuthedForRole, AuthedId},
         requests::request_info::{RefreshAccountInfoPayload, RequestInfo},
     },
 };
@@ -129,7 +133,13 @@ pub async fn set_log_settings(
 
     match state
         .db
-        .log_settings_set(scope, console.clone(), file.clone())
+        .log_settings_set(
+            scope,
+            LogTargets {
+                console: console.clone(),
+                file: file.clone(),
+            },
+        )
         .await
     {
         Ok(()) => V1Response::ok(LogSettings {
@@ -178,19 +188,24 @@ pub async fn set_secret(
     if name.is_empty() {
         return V1Response::<SecretEntry>::err(StatusCode::BAD_REQUEST, "name is required");
     }
-    let allowed_users: Vec<_> = body
+    let allowed_users = body
         .allowed_users
         .iter()
         .map(AccountRefBody::to_user_ref)
-        .collect();
-    let allowed_places: Vec<_> = body
+        .collect::<Vec<AccountUserRef>>();
+    let allowed_places = body
         .allowed_places
         .iter()
         .map(AccountRefBody::to_place_ref)
-        .collect();
+        .collect::<Vec<AccountPlaceRef>>();
     match state
         .db
-        .secrets_set(name, value, &allowed_users, &allowed_places)
+        .secrets_set(
+            SecretName(name),
+            SecretValue(value),
+            &allowed_users,
+            &allowed_places,
+        )
         .await
     {
         Ok(()) => V1Response::ok(SecretEntry {
@@ -315,7 +330,7 @@ pub async fn list_requests_by_place(
     }
 }
 
-pub async fn get_request(
+pub async fn request(
     _session: AdminSession,
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -324,7 +339,7 @@ pub async fn get_request(
         Ok(Some(req)) => V1Response::ok(req),
         Ok(None) => V1Response::err(StatusCode::NOT_FOUND, "request not found"),
         Err(e) => {
-            tracing::error!(?e, "get_request failed");
+            tracing::error!(?e, "request lookup failed");
             V1Response::err(StatusCode::INTERNAL_SERVER_ERROR, "database error")
         }
     }
@@ -358,7 +373,7 @@ pub async fn cancel_request(
 ) -> impl IntoResponse {
     match state
         .db
-        .requests_cancel(Arc::from(id.as_str()), Arc::from(session.admin_id()))
+        .requests_cancel(Arc::from(id.as_str()), AuthedId::from(session.admin_id()))
         .await
     {
         Ok(CancelResult::Ok) => V1Response::ok(serde_json::json!({ "cancelled": true })),
@@ -445,9 +460,9 @@ pub async fn login(
             });
             (jar, resp).into_response()
         }
-        Ok(app_database::api::authed::AuthedInfoResponse::NotAuthorized { error }) => {
-            V1Response::<()>::err(StatusCode::UNAUTHORIZED, error).into_response()
-        }
+        Ok(app_database::api::authed::AuthedInfoResponse::NotAuthorized(
+            app_database::api::authed::NotAuthorizedResponse { error },
+        )) => V1Response::<()>::err(StatusCode::UNAUTHORIZED, error).into_response(),
         Err(e) => {
             tracing::error!(?e, "login DB lookup failed");
             V1Response::<()>::err(StatusCode::INTERNAL_SERVER_ERROR, "database error")
@@ -469,15 +484,16 @@ pub async fn me(session: AdminSession, State(state): State<AppState>) -> impl In
         .authed_get_info_by_id(Arc::from(session.admin_id()))
         .await
     {
-        Ok(app_database::api::authed::AuthedInfoResponse::Authorized(info)) => {
-            V1Response::ok(MeResponse {
-                id: info.id,
-                name: info.name,
-                for_role: format!("{}", info.for_role),
-                readonly,
-            })
+        Ok(AuthedInfoResponse::Authorized(info)) => V1Response::ok(MeResponse {
+            id: info.id,
+            name: info.name,
+            for_role: format!("{}", info.for_role),
+            readonly,
+        }),
+        Ok(AuthedInfoResponse::NotAuthorized(_)) => {
+            V1Response::err(StatusCode::UNAUTHORIZED, "session invalid")
         }
-        _ => V1Response::err(StatusCode::UNAUTHORIZED, "session invalid"),
+        Err(_) => V1Response::err(StatusCode::UNAUTHORIZED, "session invalid"),
     }
 }
 
@@ -518,7 +534,7 @@ pub async fn create_authed(
         .authed_create(
             &body.name,
             body.for_role,
-            body.readonly,
+            Readonly::from(body.readonly),
             body.only_tagged,
             body.expires_at,
         )
@@ -555,7 +571,7 @@ pub async fn rotate_authed(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     match state.db.authed_rotate_token(Arc::from(id.as_str())).await {
-        Ok(AuthedRotateTokenResult::Ok { token }) => {
+        Ok(AuthedRotateTokenResult::Ok(RotatedToken { token })) => {
             V1Response::ok(serde_json::json!({ "token": token }))
         }
         Ok(AuthedRotateTokenResult::NotFound) => {
@@ -675,9 +691,40 @@ pub async fn update_account_place(
 
 const REFRESH_BATCH_SIZE: usize = 40;
 
-fn refresh_idempotency_key(kind: &str, platform: Platform, platform_id: &str) -> String {
+#[derive(Clone, Copy)]
+enum RefreshKeyKind {
+    User,
+    Place,
+    UsersBatch,
+    PlacesBatch,
+}
+
+impl RefreshKeyKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Place => "place",
+            Self::UsersBatch => "users-batch",
+            Self::PlacesBatch => "places-batch",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RefreshIdempotencyKey<'a> {
+    kind: RefreshKeyKind,
+    platform: Platform,
+    platform_id: &'a str,
+}
+
+fn refresh_idempotency_key(params: RefreshIdempotencyKey<'_>) -> String {
+    let RefreshIdempotencyKey {
+        kind,
+        platform,
+        platform_id,
+    } = params;
     let day = jiff::Timestamp::now().strftime("%Y%m%d").to_string();
-    format!("refresh-{kind}-{platform}-{platform_id}-{day}")
+    format!("refresh-{}-{platform}-{platform_id}-{day}", kind.as_str())
 }
 
 async fn enqueue_account_refresh(
@@ -687,12 +734,14 @@ async fn enqueue_account_refresh(
     idempotency_key: String,
 ) -> Result<app_database::api::requests::RequestIdResponse, app_database::DatabaseError> {
     db.requests_add(
-        Arc::from(admin_id),
+        AuthedId::from(admin_id),
         RequestInfo::RefreshAccountInfo(payload),
-        HashMap::new(),
-        Some(idempotency_key),
-        None,
-        None,
+        RequestsAddOptions {
+            metadata: HashMap::new(),
+            idempotency_key: Some(idempotency_key),
+            ordered_by: None,
+            ordered_in: None,
+        },
     )
     .await
 }
@@ -710,7 +759,7 @@ where
     T: Clone,
     F: Fn(&T) -> (Platform, String),
 {
-    let mut by_platform: HashMap<Platform, Vec<T>> = HashMap::new();
+    let mut by_platform = HashMap::<Platform, Vec<T>>::new();
     for item in items {
         let (platform, _) = map_ref(item);
         by_platform.entry(platform).or_default().push(item.clone());
@@ -760,7 +809,11 @@ pub async fn refresh_account_user(
         }],
         places: vec![],
     };
-    let idempotency_key = refresh_idempotency_key("user", user.platform, &user.platform_id);
+    let idempotency_key = refresh_idempotency_key(RefreshIdempotencyKey {
+        kind: RefreshKeyKind::User,
+        platform: user.platform,
+        platform_id: &user.platform_id,
+    });
 
     match enqueue_account_refresh(&state.db, session.admin_id(), payload, idempotency_key).await {
         Ok(res) => V1Response::ok(RefreshEnqueueResponse { request_id: res.id }),
@@ -803,7 +856,11 @@ pub async fn refresh_account_place(
             id: place.platform_id.clone(),
         }],
     };
-    let idempotency_key = refresh_idempotency_key("place", place.platform, &place.platform_id);
+    let idempotency_key = refresh_idempotency_key(RefreshIdempotencyKey {
+        kind: RefreshKeyKind::Place,
+        platform: place.platform,
+        platform_id: &place.platform_id,
+    });
 
     match enqueue_account_refresh(&state.db, session.admin_id(), payload, idempotency_key).await {
         Ok(res) => V1Response::ok(RefreshEnqueueResponse { request_id: res.id }),
@@ -840,13 +897,16 @@ pub async fn refresh_stale_accounts(
         }
     };
 
-    let stale_users: Vec<AccountUserInfo> =
-        users.iter().filter(|u| is_stale_user(u)).cloned().collect();
-    let stale_places: Vec<AccountPlaceInfo> = places
+    let stale_users = users
+        .iter()
+        .filter(|u| is_stale_user(u))
+        .cloned()
+        .collect::<Vec<AccountUserInfo>>();
+    let stale_places = places
         .iter()
         .filter(|p| is_stale_place(p))
         .cloned()
-        .collect();
+        .collect::<Vec<AccountPlaceInfo>>();
 
     let user_batches = batch_refs(&stale_users, REFRESH_BATCH_SIZE, |u| {
         (u.platform, u.platform_id.clone())
@@ -863,18 +923,18 @@ pub async fn refresh_stale_accounts(
             continue;
         }
         let platform = batch[0].platform;
-        let refs: Vec<AccountUserRef> = batch
+        let refs = batch
             .iter()
             .map(|u| AccountUserRef {
                 platform: u.platform,
                 id: u.platform_id.clone(),
             })
-            .collect();
-        let idempotency_key = refresh_idempotency_key(
-            "users-batch",
+            .collect::<Vec<AccountUserRef>>();
+        let idempotency_key = refresh_idempotency_key(RefreshIdempotencyKey {
+            kind: RefreshKeyKind::UsersBatch,
             platform,
-            &format!("{}:{}", batch.len(), batch[0].platform_id),
-        );
+            platform_id: &format!("{}:{}", batch.len(), batch[0].platform_id),
+        });
         let payload = RefreshAccountInfoPayload {
             users: refs,
             places: vec![],
@@ -896,18 +956,18 @@ pub async fn refresh_stale_accounts(
             continue;
         }
         let platform = batch[0].platform;
-        let refs: Vec<AccountPlaceRef> = batch
+        let refs = batch
             .iter()
             .map(|p| AccountPlaceRef {
                 platform: p.platform,
                 id: p.platform_id.clone(),
             })
-            .collect();
-        let idempotency_key = refresh_idempotency_key(
-            "places-batch",
+            .collect::<Vec<AccountPlaceRef>>();
+        let idempotency_key = refresh_idempotency_key(RefreshIdempotencyKey {
+            kind: RefreshKeyKind::PlacesBatch,
             platform,
-            &format!("{}:{}", batch.len(), batch[0].platform_id),
-        );
+            platform_id: &format!("{}:{}", batch.len(), batch[0].platform_id),
+        });
         let payload = RefreshAccountInfoPayload {
             users: vec![],
             places: refs,
@@ -1073,49 +1133,56 @@ impl AccountRefBody {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BanRuleBody {
+    pub reason: String,
+    pub ends_at: Option<String>,
+    pub duration: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LimitRuleBody {
+    pub count: u64,
+    pub timeframe: String,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(tag = "Type", rename_all = "lowercase")]
 pub enum RuleBody {
-    Ban {
-        reason: String,
-        ends_at: Option<String>,
-        duration: Option<String>,
-    },
-    Limit {
-        count: u64,
-        timeframe: String,
-    },
+    Ban(BanRuleBody),
+    Limit(LimitRuleBody),
 }
 
-fn parse_span(s: &str) -> Result<jiff::Span, String> {
-    jiff::fmt::friendly::SpanParser::new()
-        .parse_span(s)
-        .map_err(|e| e.to_string())
+fn parse_span(s: &str) -> Result<jiff::Span, jiff::Error> {
+    jiff::fmt::friendly::SpanParser::new().parse_span(s)
 }
 
-fn rule_body_to_rule(body: RuleBody) -> Result<app_database::entity::restrictions::Rule, String> {
+fn rule_body_to_rule(
+    body: RuleBody,
+) -> Result<app_database::entity::restrictions::Rule, jiff::Error> {
     match body {
-        RuleBody::Ban {
+        RuleBody::Ban(BanRuleBody {
             reason,
             ends_at,
             duration,
-        } => {
+        }) => {
             let ends_at = if let Some(dur) = duration {
                 let span = parse_span(&dur)?;
-                Some(
-                    jiff::Timestamp::now()
-                        .checked_add(span)
-                        .map_err(|e| e.to_string())?,
-                )
+                Some(jiff::Timestamp::now().checked_add(span)?)
             } else if let Some(ts) = ends_at {
-                Some(ts.parse::<jiff::Timestamp>().map_err(|e| e.to_string())?)
+                Some(ts.parse::<jiff::Timestamp>()?)
             } else {
                 None
             };
-            Ok(app_database::entity::restrictions::Rule::Ban { reason, ends_at })
+            Ok(app_database::entity::restrictions::Rule::Ban(
+                app_database::entity::restrictions::BanRule { reason, ends_at },
+            ))
         }
-        RuleBody::Limit { count, timeframe } => {
+        RuleBody::Limit(LimitRuleBody { count, timeframe }) => {
             let timeframe = parse_span(&timeframe)?;
-            Ok(app_database::entity::restrictions::Rule::Limit { count, timeframe })
+            Ok(app_database::entity::restrictions::Rule::Limit(
+                app_database::entity::restrictions::LimitRule { count, timeframe },
+            ))
         }
     }
 }
@@ -1143,7 +1210,7 @@ pub async fn create_restriction(
         Err(e) => {
             return V1Response::<app_database::api::restrictions::RestrictionCreateInfo>::err(
                 StatusCode::BAD_REQUEST,
-                &e,
+                e.to_string(),
             );
         }
     };
@@ -1196,7 +1263,7 @@ pub async fn replace_restriction(
     let rule = match rule_body_to_rule(body.rule) {
         Ok(r) => r,
         Err(e) => {
-            return V1Response::<serde_json::Value>::err(StatusCode::BAD_REQUEST, &e);
+            return V1Response::<serde_json::Value>::err(StatusCode::BAD_REQUEST, e.to_string());
         }
     };
     let user_ref = body.user.as_ref().map(AccountRefBody::to_user_ref);

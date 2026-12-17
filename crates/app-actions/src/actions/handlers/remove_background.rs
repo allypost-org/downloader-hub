@@ -1,8 +1,10 @@
 use std::{path::Path, string::ToString, time::Duration};
 
 use app_helpers::{
-    file_name::file_name_with_suffix,
-    file_type::{infer_file_type, mime},
+    fs::{
+        file_name::file_name_with_suffix,
+        file_type::{infer_file_type, mime},
+    },
     futures::tryhard,
 };
 use app_requests::{
@@ -18,7 +20,7 @@ use tracing::{trace, warn};
 
 use crate::{
     ActionCtx,
-    actions::{Action, ActionError, ActionRequest, ActionResult},
+    actions::{Action, ActionError, ActionRequest, ActionResult, RemoveBackgroundError},
     fixers::{FixRequest, Fixer, handlers::crop_image::CropImage},
 };
 
@@ -40,7 +42,7 @@ impl Action for RemoveBackground {
 
         let file_mime = match file_mime {
             Ok(Ok(x)) => x,
-            _ => return false,
+            Ok(Err(_)) | Err(_) => return false,
         };
 
         matches!(file_mime.type_(), mime::IMAGE)
@@ -58,9 +60,7 @@ impl Action for RemoveBackground {
 
         trace!("Output file path: {output_file_path:?}");
 
-        let client = Client::base().map_err(|e| {
-            ActionError::FailedAction(format!("Failed to create client: {e:?}").into())
-        })?;
+        let client = Client::base().map_err(RemoveBackgroundError::CreateClient)?;
 
         let remote_file_url = TempFileUpload::upload(&client, &request.file_path).await?;
 
@@ -72,7 +72,7 @@ impl Action for RemoveBackground {
                 Client::base()
                     .map_err(|e| {
                         trace!("Failed to run remove background task: {e:?}");
-                        ActionError::FailedAction(format!("Failed to create client: {e:?}").into())
+                        RemoveBackgroundError::CreateClient(e)
                     })?
                     .post("https://www.birefnet.top/api/generate")
                     .header(header::CONTENT_TYPE, "application/json")
@@ -84,18 +84,14 @@ impl Action for RemoveBackground {
                     .and_then(app_requests::reqwest::Response::error_for_status)
                     .map_err(|e| {
                         trace!("Failed to run remove background task: {e:?}");
-                        ActionError::FailedAction(
-                            format!("Failed to run remove background task: {e:?}").into(),
-                        )
+                        RemoveBackgroundError::RunTask(e)
                     })?
                     .json::<serde_json::Value>()
                     .await
                     .map(|x| x.as_str().unwrap_or_default().to_string())
                     .map_err(|e| {
                         trace!("Failed to run remove background task: {e:?}");
-                        ActionError::FailedAction(
-                            format!("Failed to parse remove background response: {e:?}").into(),
-                        )
+                        RemoveBackgroundError::ParseTaskResponse(e)
                     })
             }
         })
@@ -111,9 +107,9 @@ impl Action for RemoveBackground {
 
         trace!(?bg_removed_url, "Removed background url");
 
-        let mut file = File::create(&output_file_path).await.map_err(|e| {
-            ActionError::FailedAction(format!("Failed to create output file: {e:?}").into())
-        })?;
+        let mut file = File::create(&output_file_path)
+            .await
+            .map_err(RemoveBackgroundError::CreateOutput)?;
 
         trace!("Downloading file");
         let mut res = client
@@ -121,20 +117,18 @@ impl Action for RemoveBackground {
             .send()
             .await
             .and_then(app_requests::reqwest::Response::error_for_status)
-            .map_err(|e| {
-                ActionError::FailedAction(format!("Failed to download file: {e:?}").into())
-            })?
+            .map_err(RemoveBackgroundError::Download)?
             .bytes_stream();
 
         while let Some(Ok(chunk)) = res.next().await {
-            file.write_all(chunk.as_ref()).await.map_err(|e| {
-                ActionError::FailedAction(format!("Failed to write to output file: {e:?}").into())
-            })?;
+            file.write_all(chunk.as_ref())
+                .await
+                .map_err(RemoveBackgroundError::WriteOutput)?;
         }
         trace!("File downloaded");
-        file.flush().await.map_err(|e| {
-            ActionError::FailedAction(format!("Failed to flush output file: {e:?}").into())
-        })?;
+        file.flush()
+            .await
+            .map_err(RemoveBackgroundError::FlushOutput)?;
         trace!("File flushed");
 
         let res = CropImage
@@ -167,13 +161,14 @@ impl TempFileUpload {
     ) -> Result<Self, ActionError> {
         let form = {
             let file = {
-                let file = File::open(&file_path).await.map_err(|e| {
-                    ActionError::FailedAction(format!("Failed to open file: {e:?}").into())
-                })?;
+                let file = File::open(&file_path)
+                    .await
+                    .map_err(RemoveBackgroundError::OpenFile)?;
 
-                let metadata = file.metadata().await.map_err(|e| {
-                    ActionError::FailedAction(format!("Failed to get file metadata: {e:?}").into())
-                })?;
+                let metadata = file
+                    .metadata()
+                    .await
+                    .map_err(RemoveBackgroundError::FileMetadata)?;
 
                 let stream = FramedRead::new(file, BytesCodec::new());
 
@@ -196,9 +191,9 @@ impl TempFileUpload {
                 };
 
                 if let Some(mime) = file_mime {
-                    file = file.mime_str(mime.as_ref()).map_err(|e| {
-                        ActionError::FailedAction(format!("Failed to set MIME type: {e:?}").into())
-                    })?;
+                    file = file
+                        .mime_str(mime.as_ref())
+                        .map_err(RemoveBackgroundError::MimeType)?;
                 }
 
                 file
@@ -219,9 +214,7 @@ impl TempFileUpload {
             .send()
             .await
             .and_then(app_requests::reqwest::Response::error_for_status)
-            .map_err(|e| {
-                ActionError::FailedAction(format!("Failed to run file upload task: {e:?}").into())
-            })?;
+            .map_err(RemoveBackgroundError::Upload)?;
 
         trace!(?remote_upload_resp, "File upload response");
 
@@ -250,18 +243,14 @@ impl TempFileUpload {
 
                 x
             })
-            .map_err(|e| {
-                ActionError::FailedAction(
-                    format!("Failed to parse file upload response: {e:?}").into(),
-                )
-            })?;
+            .map_err(RemoveBackgroundError::ParseUpload)?;
 
         trace!(?new, "File upload url");
 
         Ok(new)
     }
 
-    async fn delete_uploaded_file(&self) -> Result<(), ActionError> {
+    async fn delete_uploaded_file(&self) -> Result<(), RemoveBackgroundError> {
         let token = match self.token.clone() {
             Some(x) => x,
             None => return Ok(()),
@@ -269,9 +258,7 @@ impl TempFileUpload {
 
         trace!(url = ?self.file_url, ?token, "Deleting remote file");
 
-        let client = Client::base().map_err(|e| {
-            ActionError::FailedAction(format!("Failed to create client: {e:?}").into())
-        })?;
+        let client = Client::base().map_err(RemoveBackgroundError::CreateClient)?;
 
         let url = self.file_url.clone();
 
@@ -285,9 +272,7 @@ impl TempFileUpload {
             .send()
             .await
             .and_then(app_requests::reqwest::Response::error_for_status)
-            .map_err(|e| {
-                ActionError::FailedAction(format!("Failed to delete remote file: {e:?}").into())
-            });
+            .map_err(RemoveBackgroundError::DeleteUpload);
 
         trace!(?res, "Deleted remote file");
 

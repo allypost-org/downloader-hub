@@ -2,11 +2,10 @@ use std::{ffi::OsStr, path::PathBuf};
 
 use app_helpers::id::time_id;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 use tokio::fs;
 
 use super::{Action, ActionError, ActionRequest, ActionResult};
-use crate::ActionCtx;
+use crate::{ActionCtx, actions::RenameToIdError};
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct RenameToId;
@@ -59,20 +58,4 @@ pub async fn rename_file_to_id(request: &ActionRequest) -> Result<PathBuf, Actio
         .map_err(RenameToIdError::Rename)?;
 
     Ok(new_file_path)
-}
-
-#[derive(Debug, Error)]
-pub enum RenameToIdError {
-    #[error("Couldn't get file name for {0:?}")]
-    NoFileName(PathBuf),
-    #[error("Couldn't get file extension for {0:?}")]
-    NoFileExtension(PathBuf),
-    #[error("Failed to rename file: {0:?}")]
-    Rename(std::io::Error),
-}
-
-impl From<RenameToIdError> for ActionError {
-    fn from(value: RenameToIdError) -> Self {
-        Self::FailedAction(value.into())
-    }
 }

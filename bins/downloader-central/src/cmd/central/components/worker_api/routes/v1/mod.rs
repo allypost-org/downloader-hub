@@ -9,15 +9,21 @@ pub mod root;
 
 pub fn create_v1_router(peering: Arc<PeeringEndpoint>) -> Router<Arc<Database>> {
     Router::new()
-        .route("/join-ticket", get(root::get_join_ticket))
-        .route("/metrics", get(root::get_metrics))
+        .route("/join-ticket", get(root::join_ticket))
+        .route("/metrics", get(root::metrics))
         .layer(Extension(peering))
+}
+
+#[derive(Debug)]
+pub struct V1Error {
+    pub status_code: http::StatusCode,
+    pub error: String,
 }
 
 #[derive(Debug)]
 pub enum V1Response<T> {
     Ok(T),
-    Err(http::StatusCode, String),
+    Err(V1Error),
 }
 
 impl<T> V1Response<T> {
@@ -29,7 +35,10 @@ impl<T> V1Response<T> {
     where
         TErr: Into<String>,
     {
-        Self::Err(status_code, error.into())
+        Self::Err(V1Error {
+            status_code,
+            error: error.into(),
+        })
     }
 }
 
@@ -41,7 +50,7 @@ impl<T: serde::Serialize> axum::response::IntoResponse for V1Response<T> {
                 "data": data,
             }))
             .into_response(),
-            Self::Err(status_code, error) => (
+            Self::Err(V1Error { status_code, error }) => (
                 status_code,
                 Json(json!({
                     "status": "error",

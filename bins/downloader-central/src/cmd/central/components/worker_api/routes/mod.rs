@@ -36,13 +36,12 @@ pub fn create_router(
     add_middlewares(
         conf,
         Router::new()
-            .route("/health", get(v1::root::get_health))
+            .route("/health", get(v1::root::health))
             .nest("/api/v1", v1::create_v1_router(peering))
             .with_state(db),
     )
 }
 
-#[allow(clippy::too_many_lines)]
 fn add_middlewares<T>(conf: &RouterConfig, router: Router<T>) -> Router<T>
 where
     T: std::clone::Clone + Send + Sync + 'static,

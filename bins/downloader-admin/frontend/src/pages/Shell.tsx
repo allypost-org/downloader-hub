@@ -1,6 +1,6 @@
 import { Link, Outlet, useRouterState } from "@tanstack/react-router";
 import { useAuthStore } from "@/stores/auth-store";
-import { useLiveStream } from "@/lib/useLiveStream";
+import { useLiveStream } from "@/hooks/useLiveStream";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 

@@ -75,7 +75,7 @@ pub struct RelayOptions {
         env = "DOWNLOADER_HUB_PEER_COMMS_RELAY",
         value_delimiter = ','
     )]
-    #[debug("{:?}", relays.iter().map(std::string::ToString::to_string).collect::<Vec<_>>())]
+    #[debug("{:?}", relays.iter().map(url::Url::as_str).collect::<Vec<_>>())]
     pub relays: Vec<Url>,
 
     /// Disable relay completely.

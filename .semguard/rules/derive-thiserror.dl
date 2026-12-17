@@ -1,0 +1,9 @@
+% Derive thiserror::Error instead of implementing the standard Error trait by hand.
+manual_error_impl(File, Line) :-
+    ref(Impl, "std::error::Error", "impl", File, Line),
+    startsWith(Impl, "impl std::error::Error for ").
+manual_error_impl(File, Line) :-
+    ref(Impl, "core::error::Error", "impl", File, Line),
+    startsWith(Impl, "impl core::error::Error for ").
+
+manual_error_impl(File, Line)

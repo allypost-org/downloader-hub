@@ -9,8 +9,12 @@ use serde_json::json;
 use tracing::{debug, trace};
 use url::Url;
 
-use super::{ExtractInfoRequest, ExtractedInfo, Extractor};
-use crate::{ActionCtx, downloaders::handlers::generic::Generic, extractors::ExtractedUrlInfo};
+use super::{ExtractInfoRequest, ExtractedInfo, Extractor, ExtractorError};
+use crate::{
+    ActionCtx,
+    downloaders::handlers::generic::Generic,
+    extractors::{ExtractedUrlInfo, TwitterError},
+};
 
 pub static URL_MATCH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -50,7 +54,7 @@ impl Extractor for Twitter {
         &self,
         ctx: &ActionCtx,
         request: &ExtractInfoRequest,
-    ) -> Result<ExtractedInfo, String> {
+    ) -> Result<ExtractedInfo, ExtractorError> {
         debug!("Downloading tweet");
 
         let tweet_info = match get_tweet_info_from_url(request.url.as_str())? {
@@ -113,13 +117,12 @@ impl Twitter {
 }
 
 #[derive(Debug)]
-#[allow(dead_code)]
 struct TweetInfo {
     username: String,
     status_id: String,
 }
 #[tracing::instrument]
-fn get_tweet_info_from_url(url: &str) -> Result<Option<TweetInfo>, String> {
+fn get_tweet_info_from_url(url: &str) -> Result<Option<TweetInfo>, TwitterError> {
     let caps = match URL_MATCH.captures(url) {
         Some(caps) => caps,
         None => {
@@ -132,12 +135,12 @@ fn get_tweet_info_from_url(url: &str) -> Result<Option<TweetInfo>, String> {
 
     let username = caps
         .name("username")
-        .ok_or_else(|| "Couldn't get username from URL match".to_string())?
+        .ok_or(TwitterError::NoUsername)?
         .as_str();
 
     let status_id = caps
         .name("status_id")
-        .ok_or_else(|| "Couldn't get status id from URL match".to_string())?
+        .ok_or(TwitterError::NoStatusId)?
         .as_str();
 
     Ok(Some(TweetInfo {
@@ -150,7 +153,7 @@ fn get_tweet_info_from_url(url: &str) -> Result<Option<TweetInfo>, String> {
 struct TweetData(serde_json::Value);
 
 #[tracing::instrument]
-async fn get_tweet_data(tweet_id: &str) -> Result<TweetData, String> {
+async fn get_tweet_data(tweet_id: &str) -> Result<TweetData, TwitterError> {
     let guest_auth = get_guest_auth().await?;
 
     let query_params = {
@@ -218,10 +221,10 @@ async fn get_tweet_data(tweet_id: &str) -> Result<TweetData, String> {
         .headers(guest_auth.get_headers())
         .send()
         .await
-        .map_err(|e| format!("Failed to send request: {:?}", e))?
+        .map_err(TwitterError::Send)?
         .json::<serde_json::Value>()
         .await
-        .map_err(|e| format!("Failed to parse response: {:?}", e))?;
+        .map_err(TwitterError::Parse)?;
 
     trace!(?resp, "Got response");
 
@@ -232,24 +235,19 @@ async fn get_tweet_data(tweet_id: &str) -> Result<TweetData, String> {
         .and_then(|x| x.as_object())
         .and_then(|x| x.get("result"))
         .map(|x| TweetData(x.clone()))
-        .ok_or_else(|| {
-            format!(
-                "Failed to get tweet data from response: {:?}",
-                resp.to_string()
-            )
-        })
+        .ok_or_else(|| TwitterError::NoTweetData(resp.to_string()))
 }
 
-#[derive(Debug)]
+#[derive(derive_more::Debug)]
 pub enum TweetMedia {
-    Photo { url: String },
-    Video { url: String },
+    Photo(#[debug("{:?}", _0.as_str())] Url),
+    Video(#[debug("{:?}", _0.as_str())] Url),
 }
 impl TweetMedia {
     #[must_use]
-    pub fn as_url(&self) -> &str {
+    pub const fn as_url(&self) -> &Url {
         match self {
-            Self::Photo { url } | Self::Video { url } => url,
+            Self::Photo(url) | Self::Video(url) => url,
         }
     }
 }
@@ -261,9 +259,10 @@ impl std::fmt::Display for TweetMedia {
 
 impl From<TweetMedia> for ExtractedUrlInfo {
     fn from(val: TweetMedia) -> Self {
-        Self::new(val.as_url()).with_preferred_downloader(match val {
-            TweetMedia::Photo { .. } => Some(Generic),
-            TweetMedia::Video { .. } => None,
+        let url = val.as_url().clone();
+        Self::new(url).with_preferred_downloader(match val {
+            TweetMedia::Photo(_) => Some(Generic),
+            TweetMedia::Video(_) => None,
         })
     }
 }
@@ -271,7 +270,7 @@ impl From<TweetMedia> for ExtractedUrlInfo {
 #[tracing::instrument(skip(tweet_data))]
 fn get_tweet_media_urls(tweet_data: &TweetData) -> Option<Vec<TweetMedia>> {
     #[derive(Debug, Clone, Deserialize)]
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     struct RespTweetMediaVideoVariant {
         bitrate: Option<i64>,
         content_type: String,
@@ -279,28 +278,36 @@ fn get_tweet_media_urls(tweet_data: &TweetData) -> Option<Vec<TweetMedia>> {
     }
 
     #[derive(Debug, Clone, Deserialize)]
-    struct RespTweetMediaVideo {
+    struct RespTweetMediaPhoto {
+        #[serde(rename = "media_url_https")]
+        url: String,
+    }
+
+    #[derive(Debug, Clone, Deserialize)]
+    struct RespTweetMediaVideoInfo {
         variants: Vec<RespTweetMediaVideoVariant>,
+    }
+
+    #[derive(Debug, Clone, Deserialize)]
+    struct RespTweetMediaVideo {
+        video_info: RespTweetMediaVideoInfo,
     }
 
     #[derive(Debug, Clone, Deserialize)]
     #[serde(tag = "type")]
     enum RespTweetMedia {
         #[serde(rename = "photo")]
-        Photo {
-            #[serde(rename = "media_url_https")]
-            url: String,
-        },
+        Photo(RespTweetMediaPhoto),
         #[serde(rename = "video")]
         #[serde(alias = "animated_gif")]
-        Video { video_info: RespTweetMediaVideo },
+        Video(RespTweetMediaVideo),
     }
     impl RespTweetMedia {
         fn into_media(self) -> Option<TweetMedia> {
             match self {
-                Self::Photo { url } => Some(TweetMedia::Photo { url }),
-                Self::Video { video_info } => {
-                    let mut variants = video_info.variants;
+                Self::Photo(photo) => Url::parse(&photo.url).ok().map(TweetMedia::Photo),
+                Self::Video(video) => {
+                    let mut variants = video.video_info.variants;
                     variants.sort_by(|lt, gt| {
                         gt.bitrate
                             .unwrap_or_default()
@@ -309,7 +316,8 @@ fn get_tweet_media_urls(tweet_data: &TweetData) -> Option<Vec<TweetMedia>> {
 
                     variants
                         .first()
-                        .map(|x| TweetMedia::Video { url: x.url.clone() })
+                        .and_then(|x| Url::parse(&x.url).ok())
+                        .map(TweetMedia::Video)
                 }
             }
         }
@@ -377,7 +385,7 @@ impl GuestAuth {
 }
 
 #[tracing::instrument]
-async fn get_guest_auth() -> Result<GuestAuth, String> {
+async fn get_guest_auth() -> Result<GuestAuth, TwitterError> {
     #[derive(Deserialize)]
     struct GetGuestIdResponse {
         guest_token: String,
@@ -390,7 +398,7 @@ async fn get_guest_auth() -> Result<GuestAuth, String> {
         .header(header::AUTHORIZATION, DEFAULT_AUTHORIZATION)
         .send()
         .await
-        .map_err(|e| format!("Failed to send request: {:?}", e))?;
+        .map_err(TwitterError::Send)?;
 
     trace!(?resp, "Got response");
 
@@ -404,7 +412,7 @@ async fn get_guest_auth() -> Result<GuestAuth, String> {
     let guest_token = resp
         .json::<GetGuestIdResponse>()
         .await
-        .map_err(|e| format!("Failed to parse response: {:?}", e))
+        .map_err(TwitterError::Parse)
         .map(|x| x.guest_token)?;
 
     debug!(?guest_token, ?cookie, "Got guest auth token");

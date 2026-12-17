@@ -191,7 +191,6 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 name = "app-actions"
 version = "0.11.5"
 dependencies = [
- "anyhow",
  "app-config",
  "app-helpers",
  "app-requests",
@@ -242,6 +241,7 @@ dependencies = [
  "serde",
  "serde_json",
  "size",
+ "thiserror 2.0.21",
  "toml",
  "url",
  "validator",
@@ -252,7 +252,6 @@ dependencies = [
 name = "app-database"
 version = "0.11.5"
 dependencies = [
- "anyhow",
  "app-config",
  "convex",
  "data-encoding",
@@ -274,9 +273,9 @@ name = "app-helpers"
 version = "0.11.5"
 dependencies = [
  "addr",
- "anyhow",
  "app-config",
  "base64 0.23.1",
+ "derive_more 2.1.1",
  "dns-lookup",
  "file-format",
  "filetime",
@@ -305,6 +304,7 @@ name = "app-logger"
 version = "0.11.5"
 dependencies = [
  "app-config",
+ "thiserror 2.0.21",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
@@ -322,7 +322,6 @@ dependencies = [
 name = "app-peer-comms"
 version = "0.11.5"
 dependencies = [
- "anyhow",
  "app-config",
  "app-database",
  "app-requests",
@@ -340,6 +339,7 @@ dependencies = [
  "irpc-iroh",
  "jiff",
  "moka",
+ "n0-error",
  "postcard",
  "serde",
  "serde_json",
@@ -360,6 +360,7 @@ dependencies = [
  "rustls 0.23.46",
  "rustls-native-certs",
  "serde",
+ "thiserror 2.0.21",
  "url",
  "webpki-root-certs",
 ]
@@ -368,9 +369,9 @@ dependencies = [
 name = "app-tasks"
 version = "0.11.5"
 dependencies = [
- "anyhow",
  "app-config",
  "jiff",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
 ]
@@ -1975,7 +1976,6 @@ dependencies = [
 name = "downloader-bot"
 version = "0.11.5"
 dependencies = [
- "anyhow",
  "app-config",
  "app-database",
  "app-helpers",
@@ -1985,6 +1985,7 @@ dependencies = [
  "arc-swap",
  "clap",
  "const_format",
+ "derive_more 2.1.1",
  "dotenvy",
  "futures",
  "http",
@@ -2019,6 +2020,7 @@ dependencies = [
  "axum-client-ip",
  "clap",
  "const_format",
+ "derive_more 2.1.1",
  "dotenvy",
  "futures",
  "http",
@@ -2047,6 +2049,7 @@ dependencies = [
  "futures",
  "http",
  "serde",
+ "thiserror 2.0.21",
  "tikv-jemallocator",
  "tokio",
  "tracing",
@@ -2059,7 +2062,6 @@ dependencies = [
 name = "downloader-worker"
 version = "0.11.5"
 dependencies = [
- "anyhow",
  "app-actions",
  "app-config",
  "app-helpers",
@@ -2077,6 +2079,7 @@ dependencies = [
  "rand 0.10.3",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
  "tikv-jemallocator",
  "tokio",
  "tracing",

@@ -33,6 +33,8 @@ React 19 + Vite + `@tanstack/react-router` + `@tanstack/react-query` + zustand +
 
 Every SPA build output must stay gitignored (`dist/`, `node_modules/`, `*.tsbuildinfo`): the `_watch` watchexec instances watch all of `./bins` and SIGKILL on any event, so a visible write from `tsc -b` (it rewrites `tsconfig.tsbuildinfo` even when up to date) kills the SPA build before `dist` updates - `build.rs` then re-runs it on every restart, an endless loop that restarts all the other dev-watch procs too.
 
+Data access: `src/lib/api.ts` holds the API types, the transport (`send` - the only `fetch`, with credentials, the `X-Downloader-Hub` header and a timeout - and `request`, which unwraps the envelope) and the session calls `auth.{me,login,logout}` used by the zustand auth store. Everything cached lives in `src/lib/queries/*`: per-domain `queryOptions` / `infiniteQueryOptions` / `mutationOptions` factories that own the query keys. Components spread them (`useQuery({ ...accountQueries.users(), refetchInterval })`) and add UI-only callbacks. Mutations declare `meta.invalidates`, and the `MutationCache` in `src/lib/queryClient.ts` invalidates those keys on success, without awaiting the refetch. semguard enforces this with `no-plain-fetch` and `query-options-factories`.
+
 Boot: `App.tsx` fetches `/auth/me` once; on 401 the router renders `/login`. The `_authed` layout route guards all pages (redirects to `/login` when no session). Login posts an admin token to `/auth/login`; the bin validates it against Convex and sets the signed cookie.
 
 ## Auth model

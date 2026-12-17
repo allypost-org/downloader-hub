@@ -11,7 +11,7 @@ use url::Url;
 
 use crate::{
     ActionCtx,
-    extractors::{ExtractInfoRequest, ExtractedInfo, Extractor},
+    extractors::{ExtractInfoRequest, ExtractedInfo, Extractor, ExtractorError, ThreadsError},
 };
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -41,7 +41,7 @@ impl Extractor for Threads {
         &self,
         _ctx: &ActionCtx,
         request: &ExtractInfoRequest,
-    ) -> Result<ExtractedInfo, String> {
+    ) -> Result<ExtractedInfo, ExtractorError> {
         let url = {
             let mut url = request.url.clone();
             url.query_pairs_mut().clear();
@@ -76,32 +76,30 @@ impl Extractor for Threads {
             ]
             .into_iter()
             .map(|(k, v): (&str, &str)| {
-                let k: HeaderName = k.parse().expect("Failed to parse header name");
-                let v: HeaderValue = v.parse().expect("Failed to parse header value");
-                (k, v)
+                (
+                    k.parse::<HeaderName>()
+                        .expect("Failed to parse header name"),
+                    v.parse::<HeaderValue>()
+                        .expect("Failed to parse header value"),
+                )
             })
             .collect();
 
-            Client::base()?.get(url).headers(headers)
+            Client::base()
+                .map_err(ThreadsError::from)?
+                .get(url)
+                .headers(headers)
         };
 
         trace!(?req, "Sending request to threads");
 
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("Failed to send request: {:?}", e))?;
+        let resp = req.send().await.map_err(ThreadsError::Send)?;
 
         trace!(?resp, "Got response from threads");
 
-        let resp = resp
-            .error_for_status()
-            .map_err(|e| format!("Got error for status: {:?}", e))?;
+        let resp = resp.error_for_status().map_err(ThreadsError::Status)?;
 
-        let html = resp
-            .text()
-            .await
-            .map_err(|e| format!("Failed to get text from response: {:?}", e))?;
+        let html = resp.text().await.map_err(ThreadsError::Body)?;
 
         trace!(len = html.len(), "Got html from threads");
 
@@ -124,14 +122,12 @@ impl Extractor for Threads {
 
                 Some(text)
             })
-            .ok_or_else(|| {
-                "Failed to find script with type application/json and containing mp4".to_string()
-            })?;
+            .ok_or(ThreadsError::NoPageData)?;
 
         trace!(len = page_data_raw.len(), "Got page data from threads");
 
         let page_data = serde_json::from_str::<serde_json::Value>(&page_data_raw)
-            .map_err(|e| format!("Failed to deserialize page data: {:?}", e))?;
+            .map_err(ThreadsError::DeserializePageData)?;
 
         trace!("Deserialized page data from threads");
 
@@ -152,7 +148,7 @@ impl Extractor for Threads {
 
         let media_result = yielder
             .find_first(&page_data)
-            .ok_or_else(|| "Failed to find media object inside page data".to_string())?;
+            .ok_or(ThreadsError::NoMediaObject)?;
 
         trace!("Found tentative media object in page data");
 
@@ -165,18 +161,16 @@ impl Extractor for Threads {
                     .as_object()?
                     .get("media")
             })
-            .ok_or_else(|| "Failed to find media object inside page data".to_string())?;
+            .ok_or(ThreadsError::NoMediaObject)?;
 
         trace!("Found actual media object inside page data");
 
         let obj = serde_json::from_value::<InstagramPost>(obj.clone())
-            .map_err(|e| format!("Failed to deserialize media object: {:?}", e))?;
+            .map_err(ThreadsError::DeserializeMedia)?;
 
         trace!(?obj, "Deserialized media object");
 
-        let media_urls = obj
-            .media_urls()
-            .ok_or_else(|| "No media urls found in media object".to_string())?;
+        let media_urls = obj.media_urls().ok_or(ThreadsError::NoMediaUrls)?;
 
         trace!(?media_urls, "Found media urls in media object");
 
@@ -197,7 +191,7 @@ struct InstagramPost {
 impl InstagramPost {
     pub fn media_urls(&self) -> Option<Vec<Url>> {
         if let Some(video) = self.video.as_ref()
-            && let Some(video_url) = video.get_media_url()
+            && let Some(video_url) = video.media_url()
         {
             return Some(vec![video_url]);
         }
@@ -206,13 +200,13 @@ impl InstagramPost {
             return Some(
                 carousel_media
                     .iter()
-                    .filter_map(InstagramMedia::get_media_url)
+                    .filter_map(InstagramMedia::media_url)
                     .collect(),
             );
         }
 
         if let Some(image) = self.image.as_ref()
-            && let Some(image_url) = image.get_media_url()
+            && let Some(image_url) = image.media_url()
         {
             return Some(vec![image_url]);
         }
@@ -226,7 +220,7 @@ impl InstagramPost {
 pub struct InstagramVideo(Vec<InstagramVideoVersion>);
 impl InstagramVideo {
     #[must_use]
-    pub fn get_media_url(&self) -> Option<Url> {
+    pub fn media_url(&self) -> Option<Url> {
         self.0.first().map(|x| x.url.clone())
     }
 }
@@ -250,8 +244,8 @@ struct InstagramMedia {
     pub image: InstagramImageV2,
 }
 impl InstagramMedia {
-    pub fn get_media_url(&self) -> Option<Url> {
-        self.image.get_media_url()
+    pub fn media_url(&self) -> Option<Url> {
+        self.image.media_url()
     }
 }
 
@@ -260,7 +254,7 @@ struct InstagramImageV2 {
     pub candidates: Vec<InstagramImageV2Candidate>,
 }
 impl InstagramImageV2 {
-    pub fn get_media_url(&self) -> Option<Url> {
+    pub fn media_url(&self) -> Option<Url> {
         self.candidates.first().map(|x| x.url.clone())
     }
 }

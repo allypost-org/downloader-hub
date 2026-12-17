@@ -1,0 +1,21 @@
+% Environment variables are read by `app-config` (clap `env = "..."`) and the
+% parsed values are passed down: no `std::env::var` lookups deep in library or
+% bin code, where the flag is invisible in `--help` and in the config dump.
+%
+% `app-logger` reads `RUST_LOG`-style filters before config exists, and build
+% scripts read Cargo's env, so both are exempt. Otherwise add an `Args` field in
+% `crates/app-config` or say why with `semguard: -no-env-outside-config`.
+env_read("std::env::var").
+env_read("std::env::var_os").
+env_read("std::env::vars").
+env_read("std::env::vars_os").
+
+env_reader_exempt(F) :- ref(F, _, _, _, _), matchesRegex(F, "^<?(app_config|app_logger)::").
+env_reader_exempt(F) :- ref(F, _, _, _, _), matchesRegex(F, "^<?build:").
+
+env_read_at(File, Line) :-
+    ref(F, T, _, File, Line),
+    env_read(T),
+    !env_reader_exempt(F).
+
+env_read_at(File, Line)

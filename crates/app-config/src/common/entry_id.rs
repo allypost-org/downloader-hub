@@ -23,8 +23,20 @@ impl EntryCategory {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Unknown entry category {0:?}. Expected one of: action, downloader, extractor, fixer")]
+pub struct UnknownEntryCategory(String);
+
+#[derive(Debug, thiserror::Error)]
+pub enum InvalidEntryId {
+    #[error("Invalid entry id. Expected `$CATEGORY:$NAME`, got {0:?}")]
+    MissingSeparator(String),
+    #[error(transparent)]
+    Category(#[from] UnknownEntryCategory),
+}
+
 impl FromStr for EntryCategory {
-    type Err = String;
+    type Err = UnknownEntryCategory;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
@@ -32,10 +44,7 @@ impl FromStr for EntryCategory {
             "downloader" => Ok(Self::Downloader),
             "extractor" => Ok(Self::Extractor),
             "fixer" => Ok(Self::Fixer),
-            other => Err(format!(
-                "Unknown entry category {other:?}. Expected one of: action, downloader, \
-                 extractor, fixer"
-            )),
+            other => Err(UnknownEntryCategory(other.to_string())),
         }
     }
 }
@@ -57,12 +66,12 @@ impl EntryId {
 }
 
 impl FromStr for EntryId {
-    type Err = String;
+    type Err = InvalidEntryId;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let (category, name) = s
             .split_once(':')
-            .ok_or_else(|| format!("Invalid entry id. Expected `$CATEGORY:$NAME`, got {s:?}"))?;
+            .ok_or_else(|| InvalidEntryId::MissingSeparator(s.to_string()))?;
 
         Ok(Self::new(category.parse()?, name))
     }

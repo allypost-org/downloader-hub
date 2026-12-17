@@ -1,11 +1,8 @@
 import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { api, type AccountRef } from "@/lib/api";
-
-interface AccountNameMap {
-  users: Record<string, string>;
-  places: Record<string, string>;
-}
+import type { AccountRef } from "@/lib/api";
+import { accountQueries } from "@/lib/queries/accounts";
+import { liveQueries, type AccountNameMap } from "@/lib/queries/live";
 
 const EMPTY: AccountNameMap = { users: {}, places: {} };
 
@@ -40,28 +37,19 @@ export function isSameRef(
  * `displayName`/`name`, then `username`, then the platform id.
  */
 export function useAccountNames() {
-  // Reactive view onto the WS-pushed name map. The `queryFn` is a no-op
-  // placeholder - the data is populated externally by `useLiveStream` via
-  // `qc.setQueryData(["account-names"], ...)`.
-  const live = useQuery<AccountNameMap | null>({
-    queryKey: ["account-names"],
-    queryFn: () => null,
-    staleTime: Infinity,
-  });
+  const live = useQuery(liveQueries.accountNames());
 
   // The stream only broadcasts changes, so a freshly loaded page sees no
   // snapshot until some account row changes; fetch once to fill the gap.
-  // Same query keys the Accounts/Requests pages use, so this is a cache hit
+  // Same queries the Accounts/Requests pages use, so this is a cache hit
   // whenever one of them already ran.
   const fallbackUsers = useQuery({
-    queryKey: ["accounts", "users"],
-    queryFn: api.listAccountUsers,
+    ...accountQueries.users(),
     staleTime: 30_000,
     enabled: !live.data,
   });
   const fallbackPlaces = useQuery({
-    queryKey: ["accounts", "places"],
-    queryFn: api.listAccountPlaces,
+    ...accountQueries.places(),
     staleTime: 30_000,
     enabled: !live.data,
   });

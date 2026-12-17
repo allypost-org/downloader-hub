@@ -29,6 +29,10 @@ pub struct WorkerConfig {
     #[clap(flatten)]
     #[validate(nested)]
     pub request: common::RequestConfig,
+
+    #[clap(flatten)]
+    #[validate(nested)]
+    pub trash: common::TrashConfig,
 }
 
 impl WorkerConfig {

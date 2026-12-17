@@ -16,6 +16,7 @@ use http::header;
 use language_tags::LanguageTag;
 use percent_encoding::{AsciiSet, CONTROLS};
 use regex::Regex;
+use thiserror::Error;
 
 use super::common::charset::Charset;
 
@@ -58,7 +59,6 @@ pub struct ExtendedValue {
 }
 
 impl ExtendedValue {
-    #[allow(dead_code)]
     #[must_use]
     pub fn try_decode(&self) -> Option<String> {
         self.charset.decode(&self.value)
@@ -68,7 +68,7 @@ impl ExtendedValue {
 impl fmt::Display for ExtendedValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let encoded_value = percent_encoding::percent_encode(&self.value[..], HTTP_VALUE);
-        if let Some(ref lang) = self.language_tag {
+        if let Some(lang) = &self.language_tag {
             write!(f, "{}'{}'{}", self.charset, lang, encoded_value)
         } else {
             write!(f, "{}''{}", self.charset, encoded_value)
@@ -77,13 +77,25 @@ impl fmt::Display for ExtendedValue {
 }
 
 /// Split at the index of the first `needle` if it exists or at the end.
+#[derive(Debug, Clone, Copy)]
+struct SplitParts<'a> {
+    first: &'a str,
+    last: &'a str,
+}
+
 #[inline]
-fn split_once(haystack: &str, needle: char) -> (&str, &str) {
+fn split_once(haystack: &str, needle: char) -> SplitParts<'_> {
     haystack.find(needle).map_or_else(
-        || (haystack, ""),
+        || SplitParts {
+            first: haystack,
+            last: "",
+        },
         |sc| {
             let (first, last) = haystack.split_at(sc);
-            (first, last.split_at(1).1)
+            SplitParts {
+                first,
+                last: last.split_at(1).1,
+            }
         },
     )
 }
@@ -91,9 +103,12 @@ fn split_once(haystack: &str, needle: char) -> (&str, &str) {
 /// Split at the index of the first `needle` if it exists or at the end, trim the right of the
 /// first part and the left of the last part.
 #[inline]
-fn split_once_and_trim(haystack: &str, needle: char) -> (&str, &str) {
-    let (first, last) = split_once(haystack, needle);
-    (first.trim_end(), last.trim_start())
+fn split_once_and_trim(haystack: &str, needle: char) -> SplitParts<'_> {
+    let parts = split_once(haystack, needle);
+    SplitParts {
+        first: parts.first.trim_end(),
+        last: parts.last.trim_start(),
+    }
 }
 
 /// The implied disposition of the content of the HTTP body.
@@ -130,7 +145,18 @@ impl<'a> From<&'a str> for DispositionType {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(clippy::large_enum_variant)]
+pub struct UnknownParam {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownExtParam {
+    pub name: String,
+    pub value: ExtendedValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DispositionParam {
     /// For [`DispositionType::FormData`] (i.e. *multipart/form-data*), the name of an field from
     /// the form.
@@ -153,7 +179,7 @@ pub enum DispositionParam {
     /// `reg-parameter`, in
     /// [RFC 6266 section 4.1](https://datatracker.ietf.org/doc/html/rfc6266#section-4.1) as
     /// `token "=" value`. Recipients should ignore unrecognizable parameters.
-    Unknown(String, String),
+    Unknown(UnknownParam),
 
     /// An unrecognized extended parameter as defined in
     /// [RFC 5987 section 3.2.1](https://datatracker.ietf.org/doc/html/rfc5987#section-3.2.1) as
@@ -161,10 +187,10 @@ pub enum DispositionParam {
     /// [RFC 6266 section 4.1](https://datatracker.ietf.org/doc/html/rfc6266#section-4.1) as
     /// `ext-token "=" ext-value`. The single trailing asterisk is not included. Recipients should
     /// ignore unrecognizable parameters.
-    UnknownExt(String, ExtendedValue),
+    UnknownExt(UnknownExtParam),
 }
 
-#[allow(dead_code)]
+#[expect(dead_code)]
 impl DispositionParam {
     #[inline]
     #[must_use]
@@ -199,7 +225,9 @@ impl DispositionParam {
     pub const fn as_name(&self) -> Option<&str> {
         match self {
             Self::Name(name) => Some(name.as_str()),
-            _ => None,
+            Self::Filename(_) | Self::FilenameExt(_) | Self::Unknown(_) | Self::UnknownExt(_) => {
+                None
+            }
         }
     }
 
@@ -209,7 +237,7 @@ impl DispositionParam {
     pub const fn as_filename(&self) -> Option<&str> {
         match self {
             Self::Filename(filename) => Some(filename.as_str()),
-            _ => None,
+            Self::Name(_) | Self::FilenameExt(_) | Self::Unknown(_) | Self::UnknownExt(_) => None,
         }
     }
 
@@ -218,17 +246,21 @@ impl DispositionParam {
     pub const fn as_filename_ext(&self) -> Option<&ExtendedValue> {
         match self {
             Self::FilenameExt(value) => Some(value),
-            _ => None,
+            Self::Name(_) | Self::Filename(_) | Self::Unknown(_) | Self::UnknownExt(_) => None,
         }
     }
 
     #[inline]
     pub fn as_unknown<T: AsRef<str>>(&self, name: T) -> Option<&str> {
         match self {
-            Self::Unknown(ext_name, value) if ext_name.eq_ignore_ascii_case(name.as_ref()) => {
-                Some(value.as_str())
+            Self::Unknown(param) if param.name.eq_ignore_ascii_case(name.as_ref()) => {
+                Some(param.value.as_str())
             }
-            _ => None,
+            Self::Unknown(_)
+            | Self::Name(_)
+            | Self::Filename(_)
+            | Self::FilenameExt(_)
+            | Self::UnknownExt(_) => None,
         }
     }
 
@@ -237,38 +269,62 @@ impl DispositionParam {
     #[inline]
     pub fn as_unknown_ext<T: AsRef<str>>(&self, name: T) -> Option<&ExtendedValue> {
         match self {
-            Self::UnknownExt(ext_name, value) if ext_name.eq_ignore_ascii_case(name.as_ref()) => {
-                Some(value)
+            Self::UnknownExt(param) if param.name.eq_ignore_ascii_case(name.as_ref()) => {
+                Some(&param.value)
             }
-            _ => None,
+            Self::UnknownExt(_)
+            | Self::Name(_)
+            | Self::Filename(_)
+            | Self::FilenameExt(_)
+            | Self::Unknown(_) => None,
         }
     }
 }
 
-pub fn parse_extended_value(val: &str) -> anyhow::Result<ExtendedValue> {
+#[derive(Debug, Error)]
+pub enum ContentDispositionError {
+    #[error("invalid charset")]
+    InvalidCharset,
+    #[error("invalid language tag")]
+    InvalidLanguageTag,
+    #[error("invalid value")]
+    InvalidValue,
+    #[error("empty disposition type")]
+    EmptyDispositionType,
+    #[error("invalid parameter name")]
+    InvalidParameterName,
+    #[error("no closing quote")]
+    NoClosingQuote,
+    #[error("empty token")]
+    EmptyToken,
+    #[error(transparent)]
+    Utf8(#[from] std::string::FromUtf8Error),
+}
+
+pub fn parse_extended_value(val: &str) -> Result<ExtendedValue, ContentDispositionError> {
     // Break into three pieces separated by the single-quote character
     let mut parts = val.splitn(3, '\'');
 
     // Interpret the first piece as a Charset
-    let charset: Charset = match parts.next() {
-        None => anyhow::bail!("invalid charset"),
-        Some(n) => FromStr::from_str(n)?,
+    let charset = match parts.next() {
+        None => return Err(ContentDispositionError::InvalidCharset),
+        Some(n) => Charset::from_str(n).map_err(|_| ContentDispositionError::InvalidCharset)?,
     };
 
     // Interpret the second piece as a language tag
-    let language_tag: Option<LanguageTag> = match parts.next() {
-        None => anyhow::bail!("invalid language tag"),
+    let language_tag = match parts.next() {
+        None => return Err(ContentDispositionError::InvalidLanguageTag),
         Some("") => None,
         Some(s) => match s.parse() {
             Ok(lt) => Some(lt),
-            Err(_) => anyhow::bail!("invalid language tag"),
+            Err(_) => return Err(ContentDispositionError::InvalidLanguageTag),
         },
     };
 
     // Interpret the third piece as a sequence of value characters
-    let value: Vec<u8> = match parts.next() {
-        None => anyhow::bail!("invalid value"),
-        Some(v) => percent_encoding::percent_decode(v.as_bytes()).collect(),
+    let value = match parts.next() {
+        None => return Err(ContentDispositionError::InvalidValue),
+        Some(v) => percent_encoding::percent_decode(v.as_bytes()).collect::<Vec<u8>>(),
     };
 
     Ok(ExtendedValue {
@@ -285,7 +341,7 @@ pub struct ContentDisposition {
     pub parameters: Vec<DispositionParam>,
 }
 
-#[allow(dead_code)]
+#[expect(dead_code)]
 impl ContentDisposition {
     /// Constructs a Content-Disposition header suitable for downloads.
     pub fn attachment(filename: impl Into<String>) -> Self {
@@ -296,80 +352,71 @@ impl ContentDisposition {
     }
 
     /// Parse a raw Content-Disposition header value.
-    pub fn from_raw(hv: &header::HeaderValue) -> anyhow::Result<Self> {
+    pub fn from_raw(hv: &header::HeaderValue) -> Result<Self, ContentDispositionError> {
         // `header::from_one_raw_str` invokes `hv.to_str` which assumes `hv` contains only visible
         //  ASCII characters. So `hv.as_bytes` is necessary here.
         let hv = String::from_utf8(hv.as_bytes().to_vec())?;
 
-        let (disp_type, mut left) = split_once_and_trim(hv.as_str().trim(), ';');
-        if disp_type.is_empty() {
-            anyhow::bail!("empty disposition type");
+        let parts = split_once_and_trim(hv.as_str().trim(), ';');
+        if parts.first.is_empty() {
+            return Err(ContentDispositionError::EmptyDispositionType);
         }
+        let mut left = parts.last;
 
         let mut cd = Self {
-            disposition: disp_type.into(),
+            disposition: parts.first.into(),
             parameters: Vec::new(),
         };
 
         while !left.is_empty() {
-            let (param_name, new_left) = split_once_and_trim(left, '=');
-            if param_name.is_empty() || param_name == "*" || new_left.is_empty() {
-                anyhow::bail!("invalid parameter name");
+            let param_parts = split_once_and_trim(left, '=');
+            if param_parts.first.is_empty()
+                || param_parts.first == "*"
+                || param_parts.last.is_empty()
+            {
+                return Err(ContentDispositionError::InvalidParameterName);
             }
-            left = new_left;
-            if let Some(param_name) = param_name.strip_suffix('*') {
-                let (ext_value, new_left) = split_once_and_trim(left, ';');
-                left = new_left;
-                let ext_value = parse_extended_value(ext_value)?;
+            left = param_parts.last;
+            if let Some(param_name) = param_parts.first.strip_suffix('*') {
+                let ext_parts = split_once_and_trim(left, ';');
+                left = ext_parts.last;
+                let ext_value = parse_extended_value(ext_parts.first)?;
 
                 let param = if param_name.eq_ignore_ascii_case("filename") {
                     DispositionParam::FilenameExt(ext_value)
                 } else {
-                    DispositionParam::UnknownExt(param_name.to_owned(), ext_value)
+                    DispositionParam::UnknownExt(UnknownExtParam {
+                        name: param_name.to_owned(),
+                        value: ext_value,
+                    })
                 };
                 cd.parameters.push(param);
             } else {
                 let value = if left.starts_with('\"') {
                     // quoted-string: defined in RFC 6266 -> RFC 2616 Section 3.6
-                    let mut escaping = false;
-                    let mut quoted_string = vec![];
-                    let mut end = None;
-                    for (i, &c) in left.as_bytes().iter().skip(1).enumerate() {
-                        if escaping {
-                            escaping = false;
-                            quoted_string.push(c);
-                        } else if c == 0x5c {
-                            // backslash
-                            escaping = true;
-                        } else if c == 0x22 {
-                            // double quote
-                            end = Some(i + 1); // cuz skipped 1 for the leading quote
-                            break;
-                        } else {
-                            quoted_string.push(c);
-                        }
-                    }
-                    left = &left[end.ok_or_else(|| anyhow::anyhow!("no closing quote"))? + 1..];
-                    left = split_once(left, ';').1.trim_start();
-                    // In fact, it should not be Err if the above code is correct.
-                    String::from_utf8(quoted_string)?
+                    let quoted = parse_quoted_string(left)?;
+                    left = quoted.rest;
+                    quoted.value
                 } else {
                     // token: won't contains semicolon according to RFC 2616 Section 2.2
-                    let (token, new_left) = split_once_and_trim(left, ';');
-                    left = new_left;
-                    if token.is_empty() {
+                    let token_parts = split_once_and_trim(left, ';');
+                    left = token_parts.last;
+                    if token_parts.first.is_empty() {
                         // quoted-string can be empty, but token cannot be empty
-                        anyhow::bail!("empty token");
+                        return Err(ContentDispositionError::EmptyToken);
                     }
-                    token.to_owned()
+                    token_parts.first.to_owned()
                 };
 
-                let param = if param_name.eq_ignore_ascii_case("name") {
+                let param = if param_parts.first.eq_ignore_ascii_case("name") {
                     DispositionParam::Name(value)
-                } else if param_name.eq_ignore_ascii_case("filename") {
+                } else if param_parts.first.eq_ignore_ascii_case("filename") {
                     DispositionParam::Filename(value)
                 } else {
-                    DispositionParam::Unknown(param_name.to_owned(), value)
+                    DispositionParam::Unknown(UnknownParam {
+                        name: param_parts.first.to_owned(),
+                        value,
+                    })
                 };
                 cd.parameters.push(param);
             }
@@ -400,31 +447,66 @@ impl ContentDisposition {
         )
     }
 
-    pub fn get_name(&self) -> Option<&str> {
+    pub fn name(&self) -> Option<&str> {
         self.parameters.iter().find_map(DispositionParam::as_name)
     }
 
-    pub fn get_filename(&self) -> Option<&str> {
+    pub fn filename(&self) -> Option<&str> {
         self.parameters
             .iter()
             .find_map(DispositionParam::as_filename)
     }
 
-    pub fn get_filename_ext(&self) -> Option<&ExtendedValue> {
+    pub fn filename_ext(&self) -> Option<&ExtendedValue> {
         self.parameters
             .iter()
             .find_map(DispositionParam::as_filename_ext)
     }
 
-    pub fn get_unknown(&self, name: impl AsRef<str>) -> Option<&str> {
+    pub fn unknown(&self, name: impl AsRef<str>) -> Option<&str> {
         let name = name.as_ref();
         self.parameters.iter().find_map(|p| p.as_unknown(name))
     }
 
-    pub fn get_unknown_ext(&self, name: impl AsRef<str>) -> Option<&ExtendedValue> {
+    pub fn unknown_ext(&self, name: impl AsRef<str>) -> Option<&ExtendedValue> {
         let name = name.as_ref();
         self.parameters.iter().find_map(|p| p.as_unknown_ext(name))
     }
+}
+
+#[derive(Debug)]
+struct QuotedString<'a> {
+    value: String,
+    rest: &'a str,
+}
+
+fn parse_quoted_string(input: &str) -> Result<QuotedString<'_>, ContentDispositionError> {
+    let mut escaping = false;
+    let mut quoted_string = vec![];
+    let mut end = None;
+    for (i, &c) in input.as_bytes().iter().skip(1).enumerate() {
+        if escaping {
+            escaping = false;
+            quoted_string.push(c);
+        } else if c == 0x5c {
+            // backslash
+            escaping = true;
+        } else if c == 0x22 {
+            // double quote
+            end = Some(i + 1); // cuz skipped 1 for the leading quote
+            break;
+        } else {
+            quoted_string.push(c);
+        }
+    }
+    let end = end.ok_or(ContentDispositionError::NoClosingQuote)?;
+    let rest = &input[end + 1..];
+    let rest = split_once(rest, ';').last.trim_start();
+    // In fact, it should not be Err if the above code is correct.
+    Ok(QuotedString {
+        value: String::from_utf8(quoted_string)?,
+        rest,
+    })
 }
 
 impl fmt::Display for DispositionType {
@@ -483,16 +565,21 @@ impl fmt::Display for DispositionParam {
                 write!(f, "filename=\"{}\"", RE.replace_all(value, "\\$0").as_ref())
             }
 
-            Self::Unknown(name, value) => {
-                write!(f, "{}=\"{}\"", name, RE.replace_all(value, "\\$0").as_ref())
+            Self::Unknown(param) => {
+                write!(
+                    f,
+                    "{}=\"{}\"",
+                    param.name,
+                    RE.replace_all(&param.value, "\\$0").as_ref()
+                )
             }
 
             Self::FilenameExt(ext_value) => {
                 write!(f, "filename*={}", ext_value)
             }
 
-            Self::UnknownExt(name, ext_value) => {
-                write!(f, "{}*={}", name, ext_value)
+            Self::UnknownExt(param) => {
+                write!(f, "{}*={}", param.name, param.value)
             }
         }
     }

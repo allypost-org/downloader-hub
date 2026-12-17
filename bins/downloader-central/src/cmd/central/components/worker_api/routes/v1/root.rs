@@ -1,6 +1,10 @@
 use std::sync::Arc;
 
-use app_database::{Database, api::authed::AuthedInfoResponse, entity::authed::AuthedForRole};
+use app_database::{
+    Database,
+    api::authed::{AuthedInfoResponse, NotAuthorizedResponse},
+    entity::authed::AuthedForRole,
+};
 use app_peer_comms::{
     PeeringEndpoint,
     ticket::targeted::{TargetedTicket, TicketTarget},
@@ -15,7 +19,7 @@ use tracing::error;
 
 use crate::cmd::central::components::metrics;
 
-pub async fn get_join_ticket(
+pub async fn join_ticket(
     State(db): State<Arc<Database>>,
     Extension(peering): Extension<Arc<PeeringEndpoint>>,
     headers: HeaderMap,
@@ -28,7 +32,7 @@ pub async fn get_join_ticket(
     };
 
     let info = match info {
-        AuthedInfoResponse::NotAuthorized { error } => {
+        AuthedInfoResponse::NotAuthorized(NotAuthorizedResponse { error }) => {
             return super::V1Response::err(StatusCode::UNAUTHORIZED, error);
         }
         AuthedInfoResponse::Authorized(info) => info,
@@ -46,7 +50,7 @@ pub async fn get_join_ticket(
     }))
 }
 
-pub async fn get_metrics() -> impl IntoResponse {
+pub async fn metrics() -> impl IntoResponse {
     let body = metrics::render();
     (
         StatusCode::OK,
@@ -55,7 +59,7 @@ pub async fn get_metrics() -> impl IntoResponse {
     )
 }
 
-pub async fn get_health() -> impl IntoResponse {
+pub async fn health() -> impl IntoResponse {
     StatusCode::OK
 }
 
