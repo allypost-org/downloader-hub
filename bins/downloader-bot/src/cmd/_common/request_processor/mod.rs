@@ -73,6 +73,12 @@ pub struct UploadFailure {
     pub error: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusControls {
+    None,
+    Cancel,
+}
+
 /// One platform-owned trait that owns its concrete status-message state and
 /// platform delivery behavior. Implemented for each platform's `StatusMessage`
 /// type; both implementations are reconstructible from stored request metadata
@@ -82,8 +88,12 @@ pub struct UploadFailure {
 /// lease is the real delivery lock. The trait never decides ownership.
 pub trait PlatformDelivery: Send + 'static {
     /// Update the status message text (edit/suppress per platform rules).
-    fn update_status_message(&mut self, text: &str)
-    -> impl std::future::Future<Output = ()> + Send;
+    /// Controls not listed in `controls` are removed from the message.
+    fn update_status_message(
+        &mut self,
+        text: &str,
+        controls: StatusControls,
+    ) -> impl std::future::Future<Output = ()> + Send;
     /// Send a supplemental (non-status) message.
     fn send_supplemental_message(&self, text: &str)
     -> impl std::future::Future<Output = ()> + Send;
@@ -370,7 +380,7 @@ async fn handle_request_status<P>(
     state: &mut WatchState<'_, P>,
     request_id: Arc<str>,
     req: &WorkRequest,
-    last_status_text: &mut Option<String>,
+    last_status_text: &mut Option<ShownStatus>,
     outcome_after_event: Option<WatchOutcome>,
 ) -> Option<WatchOutcome>
 where
@@ -384,7 +394,13 @@ where
             } else {
                 "Request is waiting for processing..."
             };
-            update_status_if_changed(state.platform, last_status_text, message).await;
+            update_status_if_changed(
+                state.platform,
+                last_status_text,
+                message,
+                StatusControls::Cancel,
+            )
+            .await;
             None
         }
         WorkRequestStatus::InProgress(progress) => {
@@ -407,6 +423,7 @@ where
                     state.platform,
                     last_status_text,
                     "Recovering delivery (waiting for prior attempt to clear)...",
+                    StatusControls::None,
                 )
                 .await;
                 return None;
@@ -424,6 +441,7 @@ where
                 state.platform,
                 last_status_text,
                 &format!("Request failed: {}", failed.reason),
+                StatusControls::None,
             )
             .await;
             Some(WatchOutcome::Done)
@@ -435,7 +453,7 @@ async fn handle_in_progress<P>(
     state: &mut WatchState<'_, P>,
     request_id: Arc<str>,
     progress: &ProgressInfo,
-    last_status_text: &mut Option<String>,
+    last_status_text: &mut Option<ShownStatus>,
     outcome_after_event: Option<WatchOutcome>,
 ) -> Option<WatchOutcome>
 where
@@ -443,7 +461,13 @@ where
 {
     if !progress.waiting_for_requester {
         if let Some(message) = progress.message.as_ref() {
-            update_status_if_changed(state.platform, last_status_text, message).await;
+            update_status_if_changed(
+                state.platform,
+                last_status_text,
+                message,
+                StatusControls::Cancel,
+            )
+            .await;
         }
         // No overall task timeout here; passive observation.
         return outcome_after_event;
@@ -485,17 +509,32 @@ const fn is_passive_status_event(event: &WorkRequestWatchEvent) -> bool {
     }
 }
 
-async fn update_status_if_changed<P>(platform: &mut P, last_text: &mut Option<String>, text: &str)
-where
+struct ShownStatus {
+    text: String,
+    controls: StatusControls,
+}
+
+async fn update_status_if_changed<P>(
+    platform: &mut P,
+    last_status: &mut Option<ShownStatus>,
+    text: &str,
+    controls: StatusControls,
+) where
     P: PlatformDelivery,
 {
-    if last_text.as_deref() == Some(text) {
+    if last_status
+        .as_ref()
+        .is_some_and(|last| last.text == text && last.controls == controls)
+    {
         trace!("Skipping unchanged request status");
         return;
     }
 
-    platform.update_status_message(text).await;
-    *last_text = Some(text.to_string());
+    platform.update_status_message(text, controls).await;
+    *last_status = Some(ShownStatus {
+        text: text.to_string(),
+        controls,
+    });
 }
 
 /// Download the authoritative (post-ack) files and deliver them through the
@@ -514,13 +553,13 @@ async fn download_and_deliver<P>(
     if files.is_empty() {
         info!(?request_id, "no files to deliver");
         platform
-            .update_status_message("Got no files back from worker")
+            .update_status_message("Got no files back from worker", StatusControls::None)
             .await;
         return;
     }
 
     platform
-        .update_status_message("Downloading media to bot...")
+        .update_status_message("Downloading media to bot...", StatusControls::None)
         .await;
 
     let concurrency_sem = Arc::new(tokio::sync::Semaphore::new(DOWNLOAD_CONCURRENCY));

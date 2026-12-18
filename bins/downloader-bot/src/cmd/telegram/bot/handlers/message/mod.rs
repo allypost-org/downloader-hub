@@ -15,11 +15,14 @@ use tracing::{info, warn};
 use url::Url;
 
 use crate::{
-    cmd::telegram::bot::{
-        TelegramBot,
-        handlers::delivery::start_request_task,
-        helpers,
-        helpers::{file_id::FileId, status_message::StatusMessage},
+    cmd::{
+        _common::button_action::ButtonAction,
+        telegram::bot::{
+            TelegramBot,
+            handlers::delivery::start_request_task,
+            helpers,
+            helpers::{file_id::FileId, status_message::StatusMessage},
+        },
     },
     peering::rpc::RpcClient,
 };
@@ -123,7 +126,10 @@ pub async fn handle_message(
 
         let mut url_status_message = url_status_message.with_job_id(result.id.clone());
         url_status_message
-            .update_message("Request added to queue")
+            .update_message_with_markup(
+                "Request added to queue",
+                ButtonAction::Cancel(result.id.clone()).telegram_keyboard(),
+            )
             .await;
 
         // Start a supervised per-request watcher for this freshly created

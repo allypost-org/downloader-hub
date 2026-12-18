@@ -1,5 +1,6 @@
 pub mod ack_delivery_result;
 pub mod add_errors_result;
+pub mod cancel_result;
 pub mod complete_account_refresh_result;
 pub mod create_result;
 pub mod fail_delivery_result;

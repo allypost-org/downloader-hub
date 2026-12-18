@@ -3,8 +3,8 @@ use std::{collections::HashMap, sync::Arc};
 use serde::{Deserialize, Serialize};
 use serenity::{
     all::{
-        ChannelId, CreateMessage, EditMessage, Message, MessageId, MessageReference,
-        MessageReferenceKind, UserId,
+        ButtonStyle, ChannelId, CreateActionRow, CreateButton, CreateMessage, EditMessage, Message,
+        MessageId, MessageReference, MessageReferenceKind, UserId,
     },
     http::{Http, HttpError},
 };
@@ -12,6 +12,31 @@ use size::Size;
 use tracing::{debug, trace, warn};
 
 use super::super::discord_bot::DiscordBot;
+use crate::cmd::_common::button_action::ButtonAction;
+
+const MAX_CUSTOM_ID_CHARS: usize = 100;
+
+impl ButtonAction {
+    /// Empty when the encoded action does not fit in Discord's custom id
+    /// limit.
+    pub fn discord_components(&self) -> Vec<CreateActionRow> {
+        let custom_id = self.encode();
+        if custom_id.chars().count() > MAX_CUSTOM_ID_CHARS {
+            warn!(action = ?self, "Custom id too long for Discord");
+            return Vec::new();
+        }
+
+        vec![CreateActionRow::Buttons(vec![
+            CreateButton::new(custom_id)
+                .label(self.label())
+                .style(ButtonStyle::Secondary),
+        ])]
+    }
+}
+
+fn components_for(button: Option<&ButtonAction>) -> Vec<CreateActionRow> {
+    button.map_or_default(ButtonAction::discord_components)
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct StatusMessage {
@@ -24,6 +49,8 @@ pub struct StatusMessage {
     last_content: Option<String>,
     #[serde(default)]
     max_filesize: Option<Size>,
+    #[serde(skip)]
+    last_button: Option<ButtonAction>,
     #[serde(skip)]
     job_id: Option<Arc<str>>,
     #[serde(skip)]
@@ -44,6 +71,7 @@ impl StatusMessage {
             status_msg_id,
             last_content: None,
             max_filesize: None,
+            last_button: None,
             job_id: None,
             bot: None,
         }
@@ -70,6 +98,10 @@ impl StatusMessage {
             return body.to_string();
         };
         format!("{body}\n---\nJob ID: `{job_id}`")
+    }
+
+    pub const fn job_id(&self) -> Option<&Arc<str>> {
+        self.job_id.as_ref()
     }
 
     pub const fn channel_id(&self) -> ChannelId {
@@ -114,7 +146,7 @@ impl StatusMessage {
 
     async fn try_send_sub_message(&self, text: &str) -> Result<Self, Box<serenity::Error>> {
         let text = self.render(text);
-        let new_msg = self.send_rendered_message(&text).await?;
+        let new_msg = self.send_rendered_message(&text, None).await?;
 
         Ok(Self {
             channel_id: new_msg.channel_id,
@@ -123,6 +155,7 @@ impl StatusMessage {
             status_msg_id: Some(new_msg.id),
             last_content: Some(text),
             max_filesize: self.max_filesize,
+            last_button: None,
             job_id: self.job_id.clone(),
             bot: self.bot.clone(),
         })
@@ -136,13 +169,18 @@ impl StatusMessage {
         &self,
         text: &str,
     ) -> Result<Message, Box<serenity::Error>> {
-        self.send_rendered_message(&self.render(text)).await
+        self.send_rendered_message(&self.render(text), None).await
     }
 
-    async fn send_rendered_message(&self, text: &str) -> Result<Message, Box<serenity::Error>> {
+    async fn send_rendered_message(
+        &self,
+        text: &str,
+        button: Option<&ButtonAction>,
+    ) -> Result<Message, Box<serenity::Error>> {
         trace!(channel_id = ?self.channel_id, "Sending additional message");
         let builder = CreateMessage::new()
             .content(text)
+            .components(components_for(button))
             .reference_message(self.original_message_reference());
         self.channel_id
             .send_message(self.http(), builder)
@@ -154,7 +192,11 @@ impl StatusMessage {
     }
 
     pub async fn update_message(&mut self, text: &str) {
-        if let Err(e) = self.try_update_message(text).await {
+        self.update_message_with_button(text, None).await;
+    }
+
+    pub async fn update_message_with_button(&mut self, text: &str, button: Option<ButtonAction>) {
+        if let Err(e) = self.try_update_message(text, button).await {
             warn!(
                 channel_id = ?self.channel_id,
                 msg_id = ?self.status_msg_id(),
@@ -164,17 +206,25 @@ impl StatusMessage {
         }
     }
 
-    async fn try_update_message(&mut self, text: &str) -> Result<(), Box<serenity::Error>> {
+    async fn try_update_message(
+        &mut self,
+        text: &str,
+        button: Option<ButtonAction>,
+    ) -> Result<(), Box<serenity::Error>> {
         let text = self.render(text);
-        if self.status_msg_id.is_some() && self.last_content.as_deref() == Some(text.as_str()) {
+        if self.status_msg_id.is_some()
+            && self.last_content.as_deref() == Some(text.as_str())
+            && self.last_button == button
+        {
             trace!(channel_id = ?self.channel_id, "Status message unchanged, skipping edit");
             return Ok(());
         }
 
         let Some(msg_id) = self.status_msg_id else {
-            let status_msg = self.send_rendered_message(&text).await?;
+            let status_msg = self.send_rendered_message(&text, button.as_ref()).await?;
             self.status_msg_id = Some(status_msg.id);
             self.last_content = Some(text);
+            self.last_button = button;
 
             trace!(
                 channel_id = ?self.channel_id,
@@ -184,7 +234,11 @@ impl StatusMessage {
             return Ok(());
         };
 
-        let builder = EditMessage::new().content(&text);
+        // Discord keeps a message's components on edits that leave them out,
+        // so they are always set, even to empty, to drop stale buttons.
+        let builder = EditMessage::new()
+            .content(&text)
+            .components(components_for(button.as_ref()));
         let res = self
             .channel_id
             .edit_message(self.http(), msg_id, builder)
@@ -212,6 +266,7 @@ impl StatusMessage {
         }
 
         self.last_content = Some(text);
+        self.last_button = button;
         trace!(
             channel_id = ?self.channel_id,
             msg_id = ?msg_id,

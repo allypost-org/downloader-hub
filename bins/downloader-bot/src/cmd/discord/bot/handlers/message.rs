@@ -19,7 +19,7 @@ use url::Url;
 
 use crate::{
     cmd::{
-        _common::accounts::MessageAccounts,
+        _common::{accounts::MessageAccounts, button_action::ButtonAction},
         discord::bot::{
             discord_bot::DiscordBot,
             handlers::delivery::start_request_task,
@@ -147,7 +147,10 @@ pub async fn handle_download_request(
 
         let mut url_status_message = url_status_message.with_job_id(result.id.clone());
         url_status_message
-            .update_message("Request added to queue")
+            .update_message_with_button(
+                "Request added to queue",
+                Some(ButtonAction::Cancel(result.id.clone())),
+            )
             .await;
 
         // Start a supervised per-request watcher for this freshly created

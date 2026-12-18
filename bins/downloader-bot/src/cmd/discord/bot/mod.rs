@@ -6,7 +6,7 @@ use std::sync::{
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 use serenity::{
-    all::{CreateMessage, GuildId, Message as SerenityMessage, Ready, ResumedEvent},
+    all::{CreateMessage, GuildId, Interaction, Message as SerenityMessage, Ready, ResumedEvent},
     prelude::*,
 };
 use tracing::{debug, info, trace, warn};
@@ -154,6 +154,10 @@ impl EventHandler for EventRouter {
         tokio::task::spawn(broadcast_loop(broadcaster, ctx.clone()));
 
         self.is_loop_running.store(true, Ordering::Relaxed);
+    }
+
+    async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
+        handlers::interaction::handle_interaction(&ctx, &self.rpc, interaction).await;
     }
 
     async fn resume(&self, _ctx: Context, _: ResumedEvent) {

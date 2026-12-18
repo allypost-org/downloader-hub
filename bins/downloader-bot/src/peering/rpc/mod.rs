@@ -8,6 +8,7 @@ use app_peer_comms::{
         central::{
             results::{
                 ack_delivery_result::WorkRequestAckResult, add_errors_result::AddErrorsResult,
+                cancel_result::WorkRequestCancelResult,
                 complete_account_refresh_result::CompleteAccountRefreshResult,
                 create_result::CreateResult, fail_delivery_result::WorkRequestFailDeliveryResult,
                 fail_result::FailResult, finish_delivery_result::WorkRequestFinishDeliveryResult,
@@ -334,6 +335,15 @@ impl RpcClient {
                 delivery_attempt_id: params.delivery_attempt_id,
                 reason: params.reason,
             })
+            .await
+    }
+
+    pub async fn work_request_cancel(
+        &self,
+        request_id: Arc<str>,
+    ) -> Result<WorkRequestCancelResult, irpc::Error> {
+        self.client()
+            .rpc(request::WorkRequestCancel { request_id })
             .await
     }
 

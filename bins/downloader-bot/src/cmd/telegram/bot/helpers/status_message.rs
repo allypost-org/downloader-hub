@@ -6,7 +6,9 @@ use teloxide::{
     dispatching::dialogue::GetChatId,
     payloads::{EditMessageTextSetters, SendMessageSetters},
     requests::Requester,
-    types::{ChatId, LinkPreviewOptions, Message, MessageId, ReplyParameters},
+    types::{
+        ChatId, InlineKeyboardMarkup, LinkPreviewOptions, Message, MessageId, ReplyParameters,
+    },
     utils::html,
 };
 use tracing::{debug, trace, warn};
@@ -25,6 +27,8 @@ pub struct StatusMessage {
     #[serde(skip)]
     last_text: Option<String>,
     #[serde(skip)]
+    last_markup: Option<InlineKeyboardMarkup>,
+    #[serde(skip)]
     job_id: Option<Arc<str>>,
     #[serde(skip)]
     tg: Option<Arc<TelegramBot>>,
@@ -37,6 +41,7 @@ impl StatusMessage {
             reply_msg_id,
             max_filesize: None,
             last_text: None,
+            last_markup: None,
             job_id: None,
             tg: None,
         }
@@ -66,6 +71,10 @@ impl StatusMessage {
             Some(job_id) => format!("{body}\n---\nJob ID: {}", html::code_inline(job_id)),
             None => body,
         }
+    }
+
+    pub const fn job_id(&self) -> Option<&Arc<str>> {
+        self.job_id.as_ref()
     }
 
     pub const fn chat_id(&self) -> ChatId {
@@ -100,7 +109,7 @@ impl StatusMessage {
 
     pub async fn try_send_sub_message(&self, text: &str) -> Result<Self, teloxide::RequestError> {
         let text = self.render(text);
-        let new_msg = self.send_rendered_message(text.clone()).await?;
+        let new_msg = self.send_rendered_message(text.clone(), None).await?;
 
         let Some(chat_id) = new_msg.chat_id() else {
             debug!(chat_id = ?self.chat_id, msg_id = ?self.status_msg_id(), "Failed to send additional message: Chat not found");
@@ -115,6 +124,7 @@ impl StatusMessage {
             reply_msg_id: Some(new_msg.id),
             max_filesize: self.max_filesize,
             last_text: Some(text),
+            last_markup: None,
             job_id: self.job_id.clone(),
             tg: self.tg.clone(),
         })
@@ -128,19 +138,24 @@ impl StatusMessage {
         &self,
         text: &str,
     ) -> Result<Message, teloxide::RequestError> {
-        self.send_rendered_message(self.render(text)).await
+        self.send_rendered_message(self.render(text), None).await
     }
 
-    async fn send_rendered_message(&self, text: String) -> Result<Message, teloxide::RequestError> {
+    async fn send_rendered_message(
+        &self,
+        text: String,
+        markup: Option<InlineKeyboardMarkup>,
+    ) -> Result<Message, teloxide::RequestError> {
         trace!(?self.chat_id, "Sending additional message");
         let tg = self.bot_arc();
         try_send_to_retrying(
             self.chat_id,
-            (text, self.msg_id),
-            Box::new(move |chat_id, (text, msg_id)| {
+            (text, self.msg_id, markup),
+            Box::new(move |chat_id, (text, msg_id, markup)| {
                 let tg = Arc::clone(&tg);
                 async move {
-                    tg.send_message(chat_id, text)
+                    let request = tg
+                        .send_message(chat_id, text)
                         .disable_notification(true)
                         .link_preview_options(LinkPreviewOptions {
                             is_disabled: true,
@@ -151,8 +166,11 @@ impl StatusMessage {
                         })
                         .reply_parameters(
                             ReplyParameters::new(msg_id).allow_sending_without_reply(),
-                        )
-                        .await
+                        );
+                    match markup {
+                        Some(markup) => request.reply_markup(markup).await,
+                        None => request.await,
+                    }
                 }
             }),
         )
@@ -164,14 +182,28 @@ impl StatusMessage {
     }
 
     pub async fn update_message(&mut self, text: &str) {
-        if let Err(e) = self.try_update_message(text).await {
+        self.update_message_with_markup(text, None).await;
+    }
+
+    /// Telegram drops a message's inline keyboard on any edit that omits it,
+    /// so `markup` must be passed on every update that should keep it.
+    pub async fn update_message_with_markup(
+        &mut self,
+        text: &str,
+        markup: Option<InlineKeyboardMarkup>,
+    ) {
+        if let Err(e) = self.try_update_message(text, markup).await {
             warn!(chat_id = ?self.chat_id, msg_id = ?self.status_msg_id(), ?e, "Failed to update message");
         }
     }
 
-    pub async fn try_update_message(&mut self, text: &str) -> Result<(), teloxide::RequestError> {
+    pub async fn try_update_message(
+        &mut self,
+        text: &str,
+        markup: Option<InlineKeyboardMarkup>,
+    ) -> Result<(), teloxide::RequestError> {
         let text = self.render(text);
-        if self.last_text.as_deref() == Some(text.as_str()) {
+        if self.last_text.as_deref() == Some(text.as_str()) && self.last_markup == markup {
             trace!(chat_id = ?self.chat_id, msg_id = ?self.status_msg_id(), "Skipped unchanged message");
             return Ok(());
         }
@@ -182,20 +214,9 @@ impl StatusMessage {
                     let tg = self.bot_arc();
                     let res = try_send_to_retrying(
                         self.chat_id,
-                        text.clone(),
-                        Box::new(move |chat_id, text| {
-                            let tg = Arc::clone(&tg);
-                            async move {
-                                tg.edit_message_text(chat_id, reply_id, text)
-                                    .link_preview_options(LinkPreviewOptions {
-                                        is_disabled: true,
-                                        prefer_large_media: false,
-                                        prefer_small_media: false,
-                                        show_above_text: false,
-                                        url: None,
-                                    })
-                                    .await
-                            }
+                        (text.clone(), markup.clone()),
+                        Box::new(move |chat_id, (text, markup)| {
+                            edit_text(Arc::clone(&tg), chat_id, reply_id, text, markup)
                         }),
                     )
                     .await;
@@ -217,6 +238,7 @@ impl StatusMessage {
                         ))
                     ) {
                         self.last_text = Some(text);
+                        self.last_markup = markup;
                         return Ok(());
                     }
 
@@ -226,15 +248,19 @@ impl StatusMessage {
                     }
 
                     self.last_text = Some(text);
+                    self.last_markup = markup;
                     trace!(chat_id = ?self.chat_id, msg_id = ?self.status_msg_id(), "Updated message");
 
                     return Ok(());
                 }
                 None => {
-                    let status_msg = self.send_rendered_message(text.clone()).await?;
+                    let status_msg = self
+                        .send_rendered_message(text.clone(), markup.clone())
+                        .await?;
 
                     self.reply_msg_id = Some(status_msg.id);
                     self.last_text = Some(text);
+                    self.last_markup = markup;
 
                     trace!(chat_id = ?self.chat_id, msg_id = ?self.status_msg_id(), "Sent additional message");
 
@@ -275,6 +301,28 @@ impl StatusMessage {
         self.tg
             .clone()
             .expect("telegram bot attached to status message")
+    }
+}
+
+async fn edit_text(
+    tg: Arc<TelegramBot>,
+    chat_id: ChatId,
+    msg_id: MessageId,
+    text: String,
+    markup: Option<InlineKeyboardMarkup>,
+) -> Result<Message, teloxide::RequestError> {
+    let request = tg
+        .edit_message_text(chat_id, msg_id, text)
+        .link_preview_options(LinkPreviewOptions {
+            is_disabled: true,
+            prefer_large_media: false,
+            prefer_small_media: false,
+            show_above_text: false,
+            url: None,
+        });
+    match markup {
+        Some(markup) => request.reply_markup(markup).await,
+        None => request.await,
     }
 }
 

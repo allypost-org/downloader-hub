@@ -4,13 +4,22 @@ use serenity::all::CreateMessage;
 use tracing::{trace, warn};
 
 use crate::cmd::{
-    _common::request_processor::{DownloadedFile, PlatformDelivery, UploadFailure},
+    _common::{
+        button_action::ButtonAction,
+        request_processor::{DownloadedFile, PlatformDelivery, StatusControls, UploadFailure},
+    },
     discord::bot::helpers::{file_group::send_attachment_groups, status_message::StatusMessage},
 };
 
 impl PlatformDelivery for StatusMessage {
-    async fn update_status_message(&mut self, text: &str) {
-        Self::update_message(self, text).await;
+    async fn update_status_message(&mut self, text: &str, controls: StatusControls) {
+        let button = match controls {
+            StatusControls::None => None,
+            StatusControls::Cancel => self
+                .job_id()
+                .map(|request_id| ButtonAction::Cancel(Arc::clone(request_id))),
+        };
+        self.update_message_with_button(text, button).await;
     }
 
     async fn send_supplemental_message(&self, text: &str) {

@@ -9,20 +9,26 @@ use teloxide::{
 use tracing::{trace, warn};
 
 use crate::cmd::{
-    _common::request_processor::{DownloadedFile, PlatformDelivery, UploadFailure},
-    telegram::bot::{
-        handlers::callback::send_as_media_keyboard,
-        helpers::{
-            file_group::{MediaGroup, MediaGroups, files_to_input_media_groups},
-            retried::try_send_to_retrying,
-            status_message::StatusMessage,
-        },
+    _common::{
+        button_action::ButtonAction,
+        request_processor::{DownloadedFile, PlatformDelivery, StatusControls, UploadFailure},
+    },
+    telegram::bot::helpers::{
+        file_group::{MediaGroup, MediaGroups, files_to_input_media_groups},
+        retried::try_send_to_retrying,
+        status_message::StatusMessage,
     },
 };
 
 impl PlatformDelivery for StatusMessage {
-    async fn update_status_message(&mut self, text: &str) {
-        Self::update_message(self, text).await;
+    async fn update_status_message(&mut self, text: &str, controls: StatusControls) {
+        let markup = match controls {
+            StatusControls::None => None,
+            StatusControls::Cancel => self.job_id().and_then(|request_id| {
+                ButtonAction::Cancel(Arc::clone(request_id)).telegram_keyboard()
+            }),
+        };
+        self.update_message_with_markup(text, markup).await;
     }
 
     async fn send_supplemental_message(&self, text: &str) {
@@ -101,21 +107,24 @@ impl PlatformDelivery for StatusMessage {
             }
         }
 
+        let send_as_media_keyboard = ButtonAction::SendAsMedia.telegram_keyboard();
         for path in png_documents {
             let tg = Arc::clone(&tg);
             let res = try_send_to_retrying(
                 chat_id,
-                path.clone(),
-                Box::new(move |chat_id, path| {
+                (path.clone(), send_as_media_keyboard.clone()),
+                Box::new(move |chat_id, (path, keyboard)| {
                     let tg = Arc::clone(&tg);
                     async move {
-                        tg.send_document(chat_id, InputFile::file(path))
+                        let request = tg
+                            .send_document(chat_id, InputFile::file(path))
                             .reply_parameters(
                                 ReplyParameters::new(replying_to_id).allow_sending_without_reply(),
-                            )
-                            .reply_markup(send_as_media_keyboard())
-                            .send()
-                            .await
+                            );
+                        match keyboard {
+                            Some(keyboard) => request.reply_markup(keyboard).send().await,
+                            None => request.send().await,
+                        }
                     }
                 }),
             )

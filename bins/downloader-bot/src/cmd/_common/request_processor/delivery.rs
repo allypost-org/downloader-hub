@@ -19,7 +19,7 @@ use app_peer_comms::{
 use tokio::time::{Instant, timeout_at};
 use tracing::{debug, info, warn};
 
-use super::{PlatformDelivery, RpcClient, download_and_deliver};
+use super::{PlatformDelivery, RpcClient, StatusControls, download_and_deliver};
 use crate::peering::rpc::{DeliveryAttemptRef, DeliveryFailureRef};
 
 /// Slightly shorter than the 10-minute delivery lease so the bot can release
@@ -223,7 +223,10 @@ impl<'a> DeliveryLease<'a, Claimed> {
         match abort {
             DeliveryAbort::Failed(reason) => {
                 platform
-                    .update_status_message(&format!("Request failed: {reason}"))
+                    .update_status_message(
+                        &format!("Request failed: {reason}"),
+                        StatusControls::None,
+                    )
                     .await;
             }
             DeliveryAbort::Unavailable => platform.delete_status_message().await,
@@ -349,7 +352,7 @@ impl<Stage: Sync> DeliveryLease<'_, Stage> {
         if matches!(result, ClaimOutcome::Done) {
             info!(?request_id, "delivery failed after exhausting attempts");
             platform
-                .update_status_message(DELIVERY_FAILURE_REASON)
+                .update_status_message(DELIVERY_FAILURE_REASON, StatusControls::None)
                 .await;
         }
         result

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::message::v1::central::{
     results::{
         ack_delivery_result::WorkRequestAckResult, add_errors_result::AddErrorsResult,
+        cancel_result::WorkRequestCancelResult,
         complete_account_refresh_result::CompleteAccountRefreshResult, create_result::CreateResult,
         fail_delivery_result::WorkRequestFailDeliveryResult, fail_result::FailResult,
         finish_delivery_result::WorkRequestFinishDeliveryResult, finish_result::FinishResult,
@@ -103,4 +104,7 @@ pub enum CentralProtocol {
     // against a newer central during a rolling deploy.
     #[rpc(tx = oneshot::Sender<FreeResult>)]
     RefuseWorkItemWithReason(request::RefuseWorkItemWithReason),
+
+    #[rpc(tx = oneshot::Sender<WorkRequestCancelResult>)]
+    WorkRequestCancel(request::WorkRequestCancel),
 }

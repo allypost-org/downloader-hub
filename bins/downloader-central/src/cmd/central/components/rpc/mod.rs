@@ -7,8 +7,8 @@ use app_database::{
     api::{
         authed::{AuthedInfoResponse, NotAuthorizedResponse},
         requests::{
-            AckDeliveryResult, ClaimedDelivery, RequestInfoResponse, RequestStatus,
-            RequestsAddOptions,
+            AckDeliveryResult, CancelOwnResult, ClaimedDelivery, RequestInfoResponse,
+            RequestStatus, RequestsAddOptions,
         },
     },
     entity::{
@@ -29,6 +29,7 @@ use app_peer_comms::{
                     ClaimedDelivery as WireClaimedDelivery, WorkRequestAckResult,
                 },
                 add_errors_result::{AddErrorsResult, AddErrorsResultStatus},
+                cancel_result::WorkRequestCancelResult,
                 complete_account_refresh_result::CompleteAccountRefreshResult,
                 create_result::{
                     CreateResult, CreateResultBanned, CreateResultData, CreateResultRateLimited,
@@ -841,6 +842,14 @@ impl CentralRpcServer {
                     }
                 }
             }
+            CentralRequest::WorkRequestCancel(r) => {
+                let WithChannels { inner, tx, .. } = r;
+                if !is_bot {
+                    let _ = tx.send(WorkRequestCancelResult::Unauthorized).await;
+                    return;
+                }
+                cancel_own_request(&db, tx, inner.request_id, authed_id).await;
+            }
             CentralRequest::GetLogSettings(r) => {
                 let WithChannels { tx, .. } = r;
                 let result = self
@@ -1030,6 +1039,28 @@ async fn account_refresh_take(
             AccountRefreshTake::Fatal
         }
     }
+}
+
+async fn cancel_own_request(
+    db: &app_database::Database,
+    tx: oneshot::Sender<WorkRequestCancelResult>,
+    request_id: RequestId,
+    authed_id: Arc<str>,
+) {
+    let result = match db
+        .requests_cancel_own(request_id, authed_id.into(), "Cancelled by the requester")
+        .await
+    {
+        Ok(CancelOwnResult::Cancelled) => WorkRequestCancelResult::Cancelled,
+        Ok(CancelOwnResult::AlreadyFinished) => WorkRequestCancelResult::AlreadyFinished,
+        Ok(CancelOwnResult::RequestNotFound) => WorkRequestCancelResult::NotFound,
+        Ok(CancelOwnResult::RequestNotSubmittedByYou) => WorkRequestCancelResult::Unauthorized,
+        Err(e) => {
+            error!(?e, "cancel own request failed");
+            WorkRequestCancelResult::BackendError
+        }
+    };
+    let _ = tx.send(result).await;
 }
 
 async fn ack_delivery(

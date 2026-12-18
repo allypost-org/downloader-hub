@@ -936,6 +936,30 @@ impl Database {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "code")]
+pub enum CancelOwnResult {
+    RequestNotFound,
+    RequestNotSubmittedByYou,
+    AlreadyFinished,
+    Cancelled,
+}
+impl Database {
+    pub async fn requests_cancel_own(
+        &self,
+        request_id: Arc<str>,
+        requester_id: AuthedId,
+        reason: &str,
+    ) -> Result<CancelOwnResult, DatabaseError> {
+        DatabaseRequest::new(functions::requests::CANCEL_OWN)
+            .with_arg("requestId", request_id.as_ref())
+            .with_arg("requesterId", requester_id.as_str())
+            .with_arg("reason", reason)
+            .mutate(self)
+            .await
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "code")]
 pub enum RemoveResult {
     RequestNotFound,
     Ok,

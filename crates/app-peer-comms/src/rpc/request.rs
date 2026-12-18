@@ -212,6 +212,12 @@ pub struct WorkRequestListMineInProgress;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WorkRequestCancel {
+    pub request_id: RequestId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GetCapabilities;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
