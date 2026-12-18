@@ -109,6 +109,7 @@ impl YtDlp {
 
         debug!("template: {:?}", &output_template);
         let mut cmd = Command::new(yt_dlp);
+        cmd.kill_on_drop(true);
         let cmd = {
             let mut cmd = cmd
                 .arg("--no-check-certificate")

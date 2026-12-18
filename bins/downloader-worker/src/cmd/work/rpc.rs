@@ -2,11 +2,14 @@ use std::sync::Arc;
 
 use app_peer_comms::{
     IrohEndpointAddr, PeeringEndpoint, irpc,
-    message::v1::central::results::{
-        add_errors_result::AddErrorsResult, fail_result::FailResult,
-        get_work_item_result::GetWorkItemResult,
-        move_to_waiting_for_requester_result::MoveToWaitingForRequesterResult,
-        take_result::FreeResult, update_status_message_result::UpdateStatusMessageResult,
+    message::v1::central::{
+        results::{
+            add_errors_result::AddErrorsResult, fail_result::FailResult,
+            get_work_item_result::GetWorkItemResult,
+            move_to_waiting_for_requester_result::MoveToWaitingForRequesterResult,
+            take_result::FreeResult, update_status_message_result::UpdateStatusMessageResult,
+        },
+        work_assignment_event::WorkAssignmentEvent,
     },
     rpc::{AuthenticateError, AuthenticatedClient, AuthenticatedSession, request},
 };
@@ -166,6 +169,15 @@ impl RpcClient {
                 request_id,
                 files_data,
             })
+            .await
+    }
+
+    pub async fn work_request_watch_assignment(
+        &self,
+        request_id: Arc<str>,
+    ) -> Result<irpc::channel::mpsc::Receiver<WorkAssignmentEvent>, irpc::Error> {
+        self.client
+            .server_streaming(request::WorkRequestWatchAssignment { request_id }, 4)
             .await
     }
 

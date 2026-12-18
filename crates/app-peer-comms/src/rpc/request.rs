@@ -218,6 +218,12 @@ pub struct WorkRequestCancel {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WorkRequestWatchAssignment {
+    pub request_id: RequestId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GetCapabilities;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

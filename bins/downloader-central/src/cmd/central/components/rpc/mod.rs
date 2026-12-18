@@ -49,6 +49,7 @@ use app_peer_comms::{
                     UpdateStatusMessageResult, UpdateStatusMessageResultStatus,
                 },
             },
+            work_assignment_event::WorkAssignmentEvent,
             work_request::request::{WorkRequest, WorkRequestError},
             work_request_snapshot::{WorkRequestSnapshot, WorkRequestSnapshotError},
             work_request_watch_event::WorkRequestWatchEvent,
@@ -850,6 +851,20 @@ impl CentralRpcServer {
                 }
                 cancel_own_request(&db, tx, inner.request_id, authed_id).await;
             }
+            CentralRequest::WorkRequestWatchAssignment(r) => {
+                let WithChannels { inner, tx, .. } = r;
+                if !is_worker {
+                    let _ = tx.send(WorkAssignmentEvent::Unauthorized).await;
+                    return;
+                }
+                tokio::spawn(watch_assignment(
+                    db.clone(),
+                    tx,
+                    inner.request_id,
+                    authed_id,
+                    conn,
+                ));
+            }
             CentralRequest::GetLogSettings(r) => {
                 let WithChannels { tx, .. } = r;
                 let result = self
@@ -1198,6 +1213,59 @@ fn decode_files_data(files_data: Option<&str>) -> Result<Vec<FileReference>, Dec
 struct WatchPermits {
     _global: tokio::sync::OwnedSemaphorePermit,
     _authed: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// Workers run one item at a time, so unlike bot watches this needs no
+/// capacity limits.
+async fn watch_assignment(
+    db: Arc<app_database::Database>,
+    tx: app_peer_comms::irpc::channel::mpsc::Sender<WorkAssignmentEvent>,
+    request_id: RequestId,
+    worker_id: Arc<str>,
+    conn: Connection,
+) {
+    let stream = match db
+        .requests_watch_assigned_to(request_id.clone(), worker_id.into())
+        .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            error!(?e, ?request_id, "assignment watch subscribe failed");
+            let _ = tx.send(WorkAssignmentEvent::BackendError).await;
+            return;
+        }
+    };
+
+    tokio::pin!(stream);
+    let mut confirmed = false;
+    loop {
+        let emission = tokio::select! {
+            biased;
+            _ = conn.closed() => return,
+            () = tx.closed() => return,
+            emission = stream.next() => emission,
+        };
+
+        let event = match emission {
+            None => return,
+            Some(Ok(true)) if confirmed => continue,
+            Some(Ok(true)) => {
+                confirmed = true;
+                WorkAssignmentEvent::Assigned
+            }
+            Some(Ok(false)) => WorkAssignmentEvent::Revoked,
+            Some(Err(e)) => {
+                warn!(?e, ?request_id, "assignment watch emission error");
+                WorkAssignmentEvent::BackendError
+            }
+        };
+
+        debug!(?request_id, ?event, "assignment watch event");
+        let _ = tx.send(event).await;
+        if event != WorkAssignmentEvent::Assigned {
+            return;
+        }
+    }
 }
 
 #[expect(clippy::significant_drop_tightening)]

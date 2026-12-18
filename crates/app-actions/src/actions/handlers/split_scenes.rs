@@ -95,6 +95,7 @@ async fn split_into_scenes(
         TempDir::in_tmp_with_prefix("split-scenes").map_err(SplitScenesError::TempDirCreate)?;
 
     let mut cmd = Command::new(scenedetect_path);
+    cmd.kill_on_drop(true);
     let cmd = cmd
         .args(["--input", config.file_path.to_str().unwrap_or_default()])
         .arg("detect-adaptive")

@@ -8,9 +8,12 @@ use app_helpers::{fs::temp_dir::TempDir, futures::task_controller::TaskControlle
 use app_peer_comms::{
     AccountPlaceRef, AccountUserRef, IrohBlobStatus, IrohBlobTicket, IrohHash, PeeringEndpoint,
     message::v1::{
-        central::work_request::{
-            WorkRequest, WorkRequestInfo,
-            request::{WorkRequestMeta, WorkRequestParts},
+        central::{
+            work_assignment_event::WorkAssignmentEvent,
+            work_request::{
+                WorkRequest, WorkRequestInfo,
+                request::{WorkRequestMeta, WorkRequestParts},
+            },
         },
         common::file::FileReference,
     },
@@ -91,22 +94,34 @@ async fn process_download_and_fix(
     let timeout = std::time::Duration::from_mins(10);
     let mut tc = TaskController::with_timeout(timeout);
 
-    let res = tc
-        .spawn(
-            download_and_fix(DownloadFixJob {
-                actions,
-                peering,
-                broadcaster: broadcaster.clone(),
-                loop_state,
-                request_id: request_id.clone(),
-                ordered_by,
-                ordered_in,
-                file_reference,
-                tmp_dir,
-            })
-            .in_current_span(),
-        )
-        .await;
+    let mut job = tc.spawn(
+        download_and_fix(DownloadFixJob {
+            actions,
+            peering,
+            broadcaster: broadcaster.clone(),
+            loop_state: loop_state.clone(),
+            request_id: request_id.clone(),
+            ordered_by,
+            ordered_in,
+            file_reference,
+            tmp_dir,
+        })
+        .in_current_span(),
+    );
+
+    let res = tokio::select! {
+        biased;
+        res = &mut job => res,
+        () = wait_for_revocation(&loop_state, Arc::clone(&request_id)) => {
+            tc.cancel();
+            // Waits for the job to be dropped, which kills its subprocesses
+            // and removes its temp dir. Not freed: the request is no longer
+            // ours to give back.
+            let _ = job.await;
+            info!("Work request was cancelled or reassigned; dropped work");
+            return;
+        }
+    };
 
     match res {
         Ok(Some(())) => {
@@ -119,6 +134,65 @@ async fn process_download_and_fix(
         Err(e) => {
             error!(?e, "Work task failed and probably panicked");
             broadcaster.send_work_request_free(request_id);
+        }
+    }
+}
+
+const ASSIGNMENT_WATCH_RETRY_DELAY: Duration = Duration::from_secs(5);
+
+enum AssignmentWatchEnd {
+    Revoked,
+    Retry,
+    GiveUp,
+}
+
+/// Resolves once central says this worker no longer owns the request. Watch
+/// failures are retried and never resolve it, so the job just runs to
+/// completion as it would without the watch.
+async fn wait_for_revocation(loop_state: &WorkerLoop, request_id: Arc<str>) {
+    loop {
+        match watch_assignment_once(loop_state, &request_id).await {
+            AssignmentWatchEnd::Revoked => return,
+            AssignmentWatchEnd::GiveUp => return std::future::pending().await,
+            AssignmentWatchEnd::Retry => tokio::time::sleep(ASSIGNMENT_WATCH_RETRY_DELAY).await,
+        }
+    }
+}
+
+async fn watch_assignment_once(
+    loop_state: &WorkerLoop,
+    request_id: &Arc<str>,
+) -> AssignmentWatchEnd {
+    let Some(rpc) = loop_state.rpc() else {
+        return AssignmentWatchEnd::Retry;
+    };
+
+    let mut rx = match rpc
+        .work_request_watch_assignment(Arc::clone(request_id))
+        .await
+    {
+        Ok(rx) => rx,
+        Err(e) => {
+            debug!(?e, "Failed to open assignment watch");
+            return AssignmentWatchEnd::Retry;
+        }
+    };
+
+    loop {
+        match rx.recv().await {
+            Ok(Some(WorkAssignmentEvent::Assigned)) => trace!("Assignment confirmed"),
+            Ok(Some(WorkAssignmentEvent::Revoked)) => return AssignmentWatchEnd::Revoked,
+            Ok(Some(WorkAssignmentEvent::Unauthorized)) => {
+                warn!("Central refused the assignment watch");
+                return AssignmentWatchEnd::GiveUp;
+            }
+            Ok(Some(WorkAssignmentEvent::BackendError) | None) => {
+                return AssignmentWatchEnd::Retry;
+            }
+            Err(e) => {
+                debug!(?e, "Assignment watch failed");
+                return AssignmentWatchEnd::Retry;
+            }
         }
     }
 }

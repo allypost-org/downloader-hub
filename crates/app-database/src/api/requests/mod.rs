@@ -280,6 +280,19 @@ impl Database {
             .await
     }
 
+    pub async fn requests_watch_assigned_to(
+        &self,
+        request_id: Arc<str>,
+        worker_id: AuthedId,
+    ) -> Result<impl futures::stream::Stream<Item = Result<bool, ResponseError>>, DatabaseError>
+    {
+        DatabaseRequest::new(functions::request_control::IS_ASSIGNED_TO)
+            .with_arg("requestId", request_id.as_ref())
+            .with_arg("workerId", worker_id.as_str())
+            .watch_query(self)
+            .await
+    }
+
     pub async fn requests_watch_mine_in_progress(
         &self,
         authed_id: Arc<str>,
@@ -949,7 +962,7 @@ impl Database {
         requester_id: AuthedId,
         reason: &str,
     ) -> Result<CancelOwnResult, DatabaseError> {
-        DatabaseRequest::new(functions::requests::CANCEL_OWN)
+        DatabaseRequest::new(functions::request_control::CANCEL_OWN)
             .with_arg("requestId", request_id.as_ref())
             .with_arg("requesterId", requester_id.as_str())
             .with_arg("reason", reason)

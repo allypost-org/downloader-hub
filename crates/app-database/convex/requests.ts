@@ -17,6 +17,7 @@ import schema, {
   requests,
   requestsId,
 } from "./schema";
+import { markCancelled } from "./helpers/cancel";
 import { randomDeliveryAttemptId } from "./helpers/delivery";
 import { Doc, Id } from "./_generated/dataModel";
 import { mergedStream, stream } from "convex-helpers/server/stream";
@@ -1848,31 +1849,6 @@ export const retry = mutation({
   },
 });
 
-async function markCancelled(
-  ctx: MutationCtx,
-  row: Doc<typeof requestsId>,
-  by: Id<typeof authedId>,
-  reason: string,
-): Promise<boolean> {
-  const status = row.status;
-  if (status.Type === "done" || status.Type === "failed") {
-    return false;
-  }
-
-  const now = BigInt(Date.now());
-  const ops: Promise<unknown>[] = [
-    ctx.db.patch(row._id, {
-      status: { Type: "failed", at: now, by, reason },
-      lastModified: now,
-    }),
-  ];
-  if (status.Type !== "pending" && status.CleanupId) {
-    ops.push(ctx.scheduler.cancel(status.CleanupId));
-  }
-  await Promise.all(ops);
-  return true;
-}
-
 export const cancel = mutation({
   args: {
     requestId: v.id(requestsId),
@@ -1898,40 +1874,6 @@ export const cancel = mutation({
     await markCancelled(ctx, row, args.by, "Cancelled by admin");
 
     return { ok: true, code: "Ok" } as const;
-  },
-});
-
-export const cancelOwn = mutation({
-  args: {
-    requestId: v.id(requestsId),
-    requesterId: v.id(authedId),
-    reason: requestFailed.reason,
-  },
-  returns: v.union(
-    v.object({ ok: v.literal(false), code: v.literal("RequestNotFound") }),
-    v.object({
-      ok: v.literal(false),
-      code: v.literal("RequestNotSubmittedByYou"),
-    }),
-    v.object({ ok: v.literal(false), code: v.literal("AlreadyFinished") }),
-    v.object({ ok: v.literal(true), code: v.literal("Cancelled") }),
-  ),
-  handler: async (ctx, args) => {
-    const row = await ctx.db.get(args.requestId);
-
-    if (!row) {
-      return { ok: false, code: "RequestNotFound" } as const;
-    }
-
-    if (row.requester !== args.requesterId) {
-      return { ok: false, code: "RequestNotSubmittedByYou" } as const;
-    }
-
-    if (!(await markCancelled(ctx, row, args.requesterId, args.reason))) {
-      return { ok: false, code: "AlreadyFinished" } as const;
-    }
-
-    return { ok: true, code: "Cancelled" } as const;
   },
 });
 

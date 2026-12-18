@@ -17,6 +17,7 @@ use crate::message::v1::central::{
         release_delivery_result::WorkRequestReleaseDeliveryResult, take_result::FreeResult,
         update_status_message_result::UpdateStatusMessageResult,
     },
+    work_assignment_event::WorkAssignmentEvent,
     work_request_snapshot::WorkRequestSnapshot,
     work_request_watch_event::WorkRequestWatchEvent,
 };
@@ -107,4 +108,7 @@ pub enum CentralProtocol {
 
     #[rpc(tx = oneshot::Sender<WorkRequestCancelResult>)]
     WorkRequestCancel(request::WorkRequestCancel),
+
+    #[rpc(tx = mpsc::Sender<WorkAssignmentEvent>)]
+    WorkRequestWatchAssignment(request::WorkRequestWatchAssignment),
 }
