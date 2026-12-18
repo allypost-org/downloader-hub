@@ -1,6 +1,13 @@
 use std::sync::LazyLock;
 
-use app_requests::{ClientError, UrlWithMeta, reqwest};
+use app_requests::{
+    ClientError, UrlWithMeta,
+    reqwest::{
+        self,
+        header::{HeaderMap, LOCATION},
+        redirect::Policy,
+    },
+};
 use regex::Regex;
 use scraper::{Html, Selector};
 use thiserror::Error;
@@ -31,6 +38,8 @@ pub enum TumblrError {
     ExtractTask(#[source] tokio::task::JoinError),
     #[error("Failed to find post in html")]
     NoPost,
+    #[error("This Tumblr post can only be viewed by logged-in users")]
+    LoginRequired,
 }
 
 impl HandlerError for TumblrError {}
@@ -60,8 +69,10 @@ impl Extractor for Tumblr {
             Twitter.screenshot_tweet_url_info(ctx, &request.url),
         );
 
-        if let Ok(post_media) = Self::fetch_post_media(&request.url).await {
-            info = info.with_urls(post_media);
+        match Self::fetch_post_media(&request.url, request.headers.clone()).await {
+            Ok(post_media) => info = info.with_urls(post_media),
+            Err(TumblrError::LoginRequired) => return Err(TumblrError::LoginRequired),
+            Err(_) => {}
         }
 
         Ok(info)
@@ -72,6 +83,9 @@ static DOMAIN_MATCH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:(?P<subdomain>[^\-][a-zA-Z0-9\-]{0,30}[^\-])\.)?tumblr\.com")
         .expect("Invalid regex")
 });
+
+const LOGIN_REQUIRED_PATH: &str = "/login_required/";
+const MAX_REDIRECTS: usize = 10;
 
 impl Tumblr {
     pub fn is_post_url(url: &Url) -> bool {
@@ -84,13 +98,36 @@ impl Tumblr {
 }
 
 impl Tumblr {
-    pub async fn fetch_post_media(url: &Url) -> Result<Vec<ExtractedUrlInfo>, TumblrError> {
-        let html = app_requests::Client::base()
-            .map_err(TumblrError::CreateClient)?
+    pub async fn fetch_post_media(
+        url: &Url,
+        headers: HeaderMap,
+    ) -> Result<Vec<ExtractedUrlInfo>, TumblrError> {
+        // Login-gated posts 302 to `/login_required/<blog>`, which (for EU
+        // clients) then bounces to a consent page that still renders fine, so
+        // the redirect itself is the only reliable signal.
+        let response = app_requests::Client::builder()
+            .redirect(Policy::custom(|attempt| {
+                if Self::is_login_required(attempt.url())
+                    || attempt.previous().len() >= MAX_REDIRECTS
+                {
+                    attempt.stop()
+                } else {
+                    attempt.follow()
+                }
+            }))
+            .build()
+            .map_err(|e| TumblrError::CreateClient(e.into()))?
             .get(url.clone())
+            .headers(headers)
             .send()
             .await
-            .map_err(TumblrError::Send)?
+            .map_err(TumblrError::Send)?;
+
+        if Self::redirects_to_login(&response) {
+            return Err(TumblrError::LoginRequired);
+        }
+
+        let html = response
             .error_for_status()
             .map_err(TumblrError::Status)?
             .text()
@@ -100,6 +137,20 @@ impl Tumblr {
         tokio::task::spawn_blocking(move || Self::extract_post_media(&html))
             .await
             .map_err(TumblrError::ExtractTask)?
+    }
+
+    fn is_login_required(url: &Url) -> bool {
+        url.path().starts_with(LOGIN_REQUIRED_PATH)
+    }
+
+    fn redirects_to_login(response: &reqwest::Response) -> bool {
+        response.status().is_redirection()
+            && response
+                .headers()
+                .get(LOCATION)
+                .and_then(|location| location.to_str().ok())
+                .and_then(|location| response.url().join(location).ok())
+                .is_some_and(|location| Self::is_login_required(&location))
     }
 
     pub fn extract_post_media(html: &str) -> Result<Vec<ExtractedUrlInfo>, TumblrError> {
