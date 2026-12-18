@@ -1,16 +1,22 @@
 use std::{path::PathBuf, sync::Arc};
 
 use teloxide::{
-    payloads::SendMediaGroupSetters, prelude::Requester, requests::Request, types::ReplyParameters,
+    payloads::{SendDocumentSetters, SendMediaGroupSetters},
+    prelude::Requester,
+    requests::Request,
+    types::{InputFile, ReplyParameters},
 };
 use tracing::{trace, warn};
 
 use crate::cmd::{
     _common::request_processor::{DownloadedFile, PlatformDelivery, UploadFailure},
-    telegram::bot::helpers::{
-        file_group::{MediaGroup, MediaGroups, files_to_input_media_groups},
-        retried::try_send_to_retrying,
-        status_message::StatusMessage,
+    telegram::bot::{
+        handlers::callback::send_as_media_keyboard,
+        helpers::{
+            file_group::{MediaGroup, MediaGroups, files_to_input_media_groups},
+            retried::try_send_to_retrying,
+            status_message::StatusMessage,
+        },
     },
 };
 
@@ -43,6 +49,7 @@ impl PlatformDelivery for StatusMessage {
     async fn send_batches(&self, files: &[DownloadedFile]) -> Vec<UploadFailure> {
         let MediaGroups {
             groups: media_groups,
+            png_documents,
             failed,
         } = files_to_input_media_groups(
             Arc::clone(&self.bot().dependency_paths),
@@ -91,6 +98,35 @@ impl PlatformDelivery for StatusMessage {
                         error: error.clone(),
                     }));
                 }
+            }
+        }
+
+        for path in png_documents {
+            let tg = Arc::clone(&tg);
+            let res = try_send_to_retrying(
+                chat_id,
+                path.clone(),
+                Box::new(move |chat_id, path| {
+                    let tg = Arc::clone(&tg);
+                    async move {
+                        tg.send_document(chat_id, InputFile::file(path))
+                            .reply_parameters(
+                                ReplyParameters::new(replying_to_id).allow_sending_without_reply(),
+                            )
+                            .reply_markup(send_as_media_keyboard())
+                            .send()
+                            .await
+                    }
+                }),
+            )
+            .await;
+
+            if let Err(e) = res {
+                warn!(?e, ?path, "Failed to send PNG document");
+                failures.push(UploadFailure {
+                    path: Some(path),
+                    error: e.to_string(),
+                });
             }
         }
 

@@ -97,10 +97,17 @@ impl TelegramBot {
 
         info!(api_url = ?bot.bot().api_url().as_str(), id = ?me.id, user = ?me.username(), name = ?me.full_name(), "Bot started");
 
-        let mut dispatcher =
-            Dispatcher::builder(bot.inner.clone(), Update::filter_message().endpoint(answer))
-                .dependencies(dptree::deps![bot, rpc])
-                .build();
+        let mut dispatcher = Dispatcher::builder(
+            bot.inner.clone(),
+            dptree::entry()
+                .branch(Update::filter_message().endpoint(answer))
+                .branch(
+                    Update::filter_callback_query()
+                        .endpoint(handlers::callback::handle_callback_query),
+                ),
+        )
+        .dependencies(dptree::deps![bot, rpc])
+        .build();
 
         Box::pin(dispatcher.dispatch()).await;
 

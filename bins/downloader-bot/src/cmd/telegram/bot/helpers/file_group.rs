@@ -14,6 +14,8 @@ use teloxide::types::{
 use tokio::sync::Mutex;
 use tracing::trace;
 
+const MAX_PHOTO_SIZE: Size = Size::from_const(10 * size::MEGABYTE);
+
 #[derive(Debug)]
 pub struct MediaGroup {
     pub media: Vec<InputMedia>,
@@ -29,6 +31,9 @@ pub struct FileGroupFailure {
 #[derive(Debug)]
 pub struct MediaGroups {
     pub groups: Vec<MediaGroup>,
+    /// Sent one per message so each can carry its own "Send as media" button,
+    /// which albums cannot have.
+    pub png_documents: Vec<PathBuf>,
     pub failed: Vec<FileGroupFailure>,
 }
 
@@ -85,9 +90,10 @@ where
     });
     trace!(?media_files, "Converted to media files");
 
-    let chunkable_groups = {
+    let (chunkable_groups, pngs) = {
         #[derive(Debug, Eq, PartialEq, Hash)]
         enum ChunkGroup {
+            Png,
             Document,
             Audio,
             Other,
@@ -97,6 +103,7 @@ where
         for f in media_files {
             let group_name = match f.media {
                 InputMedia::Audio(_) => ChunkGroup::Audio,
+                InputMedia::Document(_) if f.file_info.is_png() => ChunkGroup::Png,
                 InputMedia::Document(_) => ChunkGroup::Document,
                 InputMedia::Photo(_) | InputMedia::Video(_) | InputMedia::Animation(_) => {
                     ChunkGroup::Other
@@ -110,7 +117,9 @@ where
             }
         }
 
-        groups.into_values().collect::<Vec<_>>()
+        let pngs = groups.remove(&ChunkGroup::Png).unwrap_or_default();
+
+        (groups.into_values().collect::<Vec<_>>(), pngs)
     };
     trace!(?chunkable_groups, "Partitioned files");
 
@@ -132,9 +141,62 @@ where
     }
     trace!(?groups, "Got file groupings");
 
+    let mut png_documents = Vec::new();
+    for png in pngs {
+        let Chunked {
+            groups: chunks,
+            failed: failed_inner,
+        } = chunk(vec![png], max_size);
+        failed.extend(failed_inner);
+        png_documents.extend(chunks.into_iter().flatten().map(|item| item.file_info.path));
+    }
+    trace!(?png_documents, "Got standalone PNG documents");
+
     trace!(?failed, "Got final failed paths");
 
-    MediaGroups { groups, failed }
+    MediaGroups {
+        groups,
+        png_documents,
+        failed,
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PhotoIncompatibility {
+    #[error("could not read the file")]
+    Unreadable,
+    #[error("the file is not an image")]
+    NotAnImage,
+    #[error("the file is too large to send as a photo: {0} > {max}", max = MAX_PHOTO_SIZE)]
+    TooLarge(Size),
+    #[error("the image dimensions are outside Telegram's photo limits")]
+    Dimensions,
+}
+
+pub async fn check_photo_compatible(
+    dependency_paths: Arc<app_config::common::ProgramPathConfig>,
+    path: &Path,
+) -> Result<(), PhotoIncompatibility> {
+    let FileInfos { infos, .. } = infos_from_files(dependency_paths, [path]).await;
+    let info = infos
+        .into_iter()
+        .next()
+        .ok_or(PhotoIncompatibility::Unreadable)?;
+
+    if info.mime.as_ref().is_none_or(|m| m.type_() != "image") {
+        return Err(PhotoIncompatibility::NotAnImage);
+    }
+
+    let size = Size::from_const(info.metadata.len().cast_signed());
+    if size > MAX_PHOTO_SIZE {
+        return Err(PhotoIncompatibility::TooLarge(size));
+    }
+
+    if !info.dimensions_within_limits() {
+        return Err(PhotoIncompatibility::Dimensions);
+    }
+
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -146,6 +208,12 @@ struct FileInfo {
 }
 
 impl FileInfo {
+    fn is_png(&self) -> bool {
+        self.mime
+            .as_ref()
+            .is_some_and(|m| m.essence_str() == "image/png")
+    }
+
     pub const fn dimensions_within_limits(&self) -> bool {
         let Some(dimensions) = &self.dimensions else {
             return true;
